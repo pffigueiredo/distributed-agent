@@ -10,12 +10,15 @@ const projectRoot = path.resolve(here, "../..");
 const webRoot = path.resolve(projectRoot, "web");
 const opencodeLogPath = path.resolve(projectRoot, "opencode.log");
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT ?? 3001);
 const ALLOWED_ORIGIN = new Set([
-  "http://localhost:3000",
-  "http://127.0.0.1:3000",
+  `http://localhost:${PORT}`,
+  `http://127.0.0.1:${PORT}`,
 ]);
-const ALLOWED_HOST = new Set(["localhost:3000", "127.0.0.1:3000"]);
+const ALLOWED_HOST = new Set([
+  `localhost:${PORT}`,
+  `127.0.0.1:${PORT}`,
+]);
 
 // ----- Shared per-process single-session state -----
 interface SseClient {
