@@ -278,7 +278,21 @@ app.get("/events", (c) => {
 
       session.sseClients.add(client);
 
-      // SSE comment heartbeat every 10s — does not fire browser onmessage.
+      // Write an initial keepalive immediately so the browser's EventSource
+      // sees bytes before its internal connect-timeout fires. Without this,
+      // some browsers (and some proxies) treat a headers-only response as a
+      // hung connection and trigger onerror before the first heartbeat.
+      try {
+        controller.enqueue(
+          encoder.encode(`: connected sessionId=${session.id}\n\n`),
+        );
+      } catch {
+        closed = true;
+      }
+
+      // SSE comment heartbeat every 3s — does not fire browser onmessage.
+      // 3s is well inside every browser's idle-SSE tolerance and keeps the
+      // connection visibly healthy during quiet periods (no active turn).
       const heartbeat = setInterval(() => {
         if (closed) return;
         try {
@@ -286,7 +300,7 @@ app.get("/events", (c) => {
         } catch {
           closed = true;
         }
-      }, 10_000);
+      }, 3_000);
 
       // Cleanup on abort (client disconnect).
       c.req.raw.signal?.addEventListener("abort", () => {
