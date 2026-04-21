@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>ACP PoC</title>
+<style>
+  body { font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; margin: 0; padding: 12px; background: #0b0d10; color: #d6d6d6; }
+  #log { white-space: pre-wrap; padding-bottom: 60px; }
+  #log > div { margin-bottom: 8px; padding: 6px 8px; border-radius: 4px; }
+  .user   { background: #1a2436; color: #9fd1ff; }
+  .assist { background: #16201a; color: #c4e5c4; }
+  .tool   { background: #2a230f; color: #f0d084; white-space: pre-wrap; }
+  .perm   { background: #3a1e1e; color: #ffb3b3; padding: 10px; }
+  .perm button { margin-right: 6px; margin-top: 6px; }
+  .meta   { background: #1f1f22; color: #8a8a95; font-size: 11px; }
+  .err    { background: #3a1818; color: #ff9d9d; }
+  #prompt-row { position: fixed; bottom: 0; left: 0; right: 0; padding: 8px; background: #111418; border-top: 1px solid #222; display: flex; gap: 6px; }
+  #prompt { flex: 1; padding: 6px; background: #1a1d22; color: #e6e6e6; border: 1px solid #2a2d33; border-radius: 3px; font: inherit; }
+  button { padding: 6px 10px; background: #2a2d33; color: #e6e6e6; border: 1px solid #3a3d43; border-radius: 3px; cursor: pointer; font: inherit; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+</style>
+</head>
+<body>
+<div id="log"></div>
+<div id="prompt-row">
+  <input id="prompt" placeholder="Ask the agent…" autofocus />
+  <button id="send">Send</button>
+  <button id="cancel" disabled>Cancel</button>
+</div>
+
+<script>
+const logEl = document.getElementById("log");
+const promptEl = document.getElementById("prompt");
+const sendBtn = document.getElementById("send");
+const cancelBtn = document.getElementById("cancel");
+
+let sessionId = null;
+let currentAssistDiv = null;          // active assistant message div being streamed into
+const toolDivs = new Map();           // toolCallId → div for in-place updates
+
+function appendLog(cls, content) {
+  const d = document.createElement("div");
+  d.className = cls;
+  d.textContent = content;
+  logEl.appendChild(d);
+  window.scrollTo(0, document.body.scrollHeight);
+  return d;
+}
+
+function appendAssistChunk(text) {
+  if (!currentAssistDiv) currentAssistDiv = appendLog("assist", "");
+  currentAssistDiv.textContent += text;
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+async function rpc(body) {
+  const res = await fetch("/rpc", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (res.status === 204) return null;
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+  return json;
+}
+
+async function init() {
+  appendLog("meta", "initialize…");
+  await rpc({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+    },
+  });
+  appendLog("meta", "session/new…");
+  const sess = await rpc({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "session/new",
+    params: {},
+  });
+  sessionId = sess.sessionId;
+  appendLog("meta", `sessionId=${sessionId}`);
+
+  const es = new EventSource(`/events?sessionId=${encodeURIComponent(sessionId)}`);
+  es.onmessage = (ev) => handleFrame(JSON.parse(ev.data));
+  es.onerror = () => appendLog("err", "[SSE disconnected — reload the page to reconnect]");
+}
+
+function handleFrame(frame) {
+  // Agent-initiated request: method + id
+  if (frame.method && frame.id !== undefined) {
+    if (frame.method === "session/request_permission") {
+      renderPermissionPrompt(frame.id, frame.params);
+      return;
+    }
+    // Unhandled agent-initiated method — reply with error so agent doesn't hang.
+    rpc({
+      jsonrpc: "2.0",
+      id: frame.id,
+      error: { code: -32601, message: `method not implemented: ${frame.method}` },
+    }).catch(() => {});
+    return;
+  }
+
+  // Notification: method, no id
+  if (frame.method && frame.id === undefined) {
+    if (frame.method === "session/update") handleSessionUpdate(frame.params);
+    else if (frame.method === "bridge/agent_died") {
+      appendLog("err", `[bridge] agent subprocess died — reload to recover`);
+      sendBtn.disabled = true;
+      cancelBtn.disabled = true;
+    } else {
+      appendLog("meta", `unhandled notification: ${frame.method}`);
+    }
+    return;
+  }
+}
+
+function handleSessionUpdate(params) {
+  // ACP session/update params: { sessionId, update: { sessionUpdate, ... } }
+  const update = params.update || params; // be lenient with shape
+  const kind = update.sessionUpdate;
+
+  if (kind === "agent_message_chunk") {
+    const text = update.content?.text ?? "";
+    appendAssistChunk(text);
+    return;
+  }
+  if (kind === "tool_call") {
+    const id = update.toolCallId;
+    const label = `[tool] ${update.title || update.rawInput?.tool || "tool_call"} (${update.status || "pending"})`;
+    const d = appendLog("tool", label);
+    if (id) toolDivs.set(id, d);
+    return;
+  }
+  if (kind === "tool_call_update") {
+    const id = update.toolCallId;
+    const d = id ? toolDivs.get(id) : null;
+    const label = `[tool] ${id} → ${update.status}${update.rawOutput ? "\n" + JSON.stringify(update.rawOutput).slice(0, 300) : ""}`;
+    if (d) d.textContent = label;
+    else appendLog("tool", label);
+    return;
+  }
+  if (kind === "user_message_chunk") return; // server echoes; we already rendered
+  if (kind === "plan") {
+    appendLog("meta", `[plan] ${JSON.stringify(update.entries || update).slice(0, 400)}`);
+    return;
+  }
+  // Fallback: log the raw update kind.
+  appendLog("meta", `session/update: ${kind} ${JSON.stringify(update).slice(0, 200)}`);
+}
+
+function renderPermissionPrompt(id, params) {
+  const d = document.createElement("div");
+  d.className = "perm";
+  const title = params.toolCall?.title || params.title || "Permission required";
+  const label = document.createElement("div");
+  label.textContent = `[permission] ${title}`;
+  d.appendChild(label);
+
+  const options = params.options || [
+    { optionId: "allow_once", name: "Allow" },
+    { optionId: "reject_once", name: "Reject" },
+  ];
+  for (const opt of options) {
+    const btn = document.createElement("button");
+    btn.textContent = opt.name || opt.optionId;
+    btn.addEventListener("click", async () => {
+      d.querySelectorAll("button").forEach((b) => (b.disabled = true));
+      try {
+        await rpc({
+          jsonrpc: "2.0",
+          id,
+          result: { outcome: { outcome: "selected", optionId: opt.optionId } },
+        });
+        label.textContent = `[permission] ${title} → ${opt.optionId}`;
+      } catch (err) {
+        appendLog("err", `permission reply failed: ${err.message}`);
+      }
+    });
+    d.appendChild(btn);
+  }
+  logEl.appendChild(d);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+sendBtn.addEventListener("click", async () => {
+  const text = promptEl.value.trim();
+  if (!text || !sessionId) return;
+  appendLog("user", text);
+  promptEl.value = "";
+  currentAssistDiv = null;
+
+  sendBtn.disabled = true;
+  cancelBtn.disabled = false;
+  try {
+    const res = await rpc({
+      jsonrpc: "2.0",
+      id: Date.now(),
+      method: "session/prompt",
+      params: {
+        sessionId,
+        prompt: [{ type: "text", text }],
+      },
+    });
+    appendLog("meta", `session/prompt returned stopReason=${res?.stopReason}`);
+  } catch (err) {
+    appendLog("err", `prompt failed: ${err.message}`);
+  } finally {
+    sendBtn.disabled = false;
+    cancelBtn.disabled = true;
+  }
+});
+
+cancelBtn.addEventListener("click", async () => {
+  if (!sessionId) return;
+  appendLog("meta", `session/cancel @ ${Date.now()}`);
+  try {
+    await rpc({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId },
+    });
+  } catch (err) {
+    appendLog("err", `cancel failed: ${err.message}`);
+  }
+});
+
+promptEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendBtn.click();
+  }
+});
+
+init().catch((err) => appendLog("err", `init failed: ${err.message}`));
+</script>
+</body>
+</html>
