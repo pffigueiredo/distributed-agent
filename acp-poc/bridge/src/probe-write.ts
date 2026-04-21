@@ -1,4 +1,5 @@
 // One-off: try to force a permission prompt by asking the agent to write a file.
+export {};
 const PORT = Number(process.env.PORT ?? 3001);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ORIGIN = `http://127.0.0.1:${PORT}`;

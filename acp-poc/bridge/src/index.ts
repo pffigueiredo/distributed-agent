@@ -30,6 +30,8 @@ interface Session {
   id: string;
   turnInFlight: boolean;
   sseClients: Set<SseClient>;
+  // Cached session/new response so idempotent re-calls return identical shape.
+  newResponse: unknown;
 }
 
 let activeSession: Session | null = null;
@@ -189,11 +191,13 @@ app.post("/rpc", async (c) => {
   }
 
   if (frame.method === "session/new") {
+    // Idempotent: if a session already exists on this bridge, return the cached
+    // session/new response. Browser reloads hit this path; re-issuing session/new
+    // to opencode would create a second agent-side session the bridge then
+    // couldn't route to. 409'ing instead would force a bridge restart on every
+    // SSE drop — self-DoS, not security.
     if (activeSession) {
-      return c.json(
-        { error: "single-session PoC; a session is already active" },
-        409,
-      );
+      return c.json(activeSession.newResponse as object);
     }
     let result: unknown;
     try {
@@ -216,6 +220,7 @@ app.post("/rpc", async (c) => {
       id: sessionId,
       turnInFlight: false,
       sseClients: new Set(),
+      newResponse: result,
     };
     return c.json(result as object);
   }
