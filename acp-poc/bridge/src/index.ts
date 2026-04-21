@@ -87,24 +87,38 @@ acpEnsure();
 // ----- Hono app -----
 const app = new Hono();
 
-// Origin + Host middleware on every route except GET /.
+// Origin + Host middleware.
+//
+// Host is checked everywhere (DNS rebinding defense — exact-match allowlist).
+//
+// Origin rules differ by method because the browser's Fetch-spec behavior
+// differs:
+//   - POST /rpc: Origin is ALWAYS sent (browsers send Origin on every POST).
+//     Require Origin present AND matching. Absent Origin = non-browser client
+//     (curl, server-side) and is rejected to close CSRF / tool-callback vectors.
+//   - GET /events (SSE) and GET /: Origin is OMITTED on same-origin GETs
+//     (same-origin EventSource navigates and fetches skip Origin per spec).
+//     A cross-origin attacker's request WILL carry Origin, so the right rule
+//     is "if Origin is present it must match; if absent, allow" — this still
+//     blocks cross-origin EventSource (Origin mismatch) without breaking the
+//     legitimate same-origin case where Origin isn't sent.
 app.use("*", async (c, next) => {
-  // Require Host match (DNS rebinding defense).
   const host = c.req.header("host");
   if (!host || !ALLOWED_HOST.has(host)) {
     return c.text(`forbidden host: ${host ?? "(none)"}`, 403);
   }
 
-  // Origin check applies to mutating endpoints and SSE. GET / (HTML page) is
-  // exempt — a top-level navigation doesn't send Origin.
+  const origin = c.req.header("origin");
   const method = c.req.method;
-  const pathname = new URL(c.req.url).pathname;
-  const requiresOrigin =
-    method !== "GET" || pathname === "/events";
-  if (requiresOrigin) {
-    const origin = c.req.header("origin");
+
+  if (method === "POST") {
     if (!origin || !ALLOWED_ORIGIN.has(origin)) {
       return c.text(`forbidden origin: ${origin ?? "(none)"}`, 403);
+    }
+  } else {
+    // GET/HEAD/etc: allow absent Origin (same-origin), reject mismatched.
+    if (origin && !ALLOWED_ORIGIN.has(origin)) {
+      return c.text(`forbidden origin: ${origin}`, 403);
     }
   }
   await next();
