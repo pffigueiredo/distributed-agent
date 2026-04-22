@@ -93,6 +93,17 @@ The 13-row coverage table in `docs/ui-requirements.md` posed the question: *can 
 
 **Test coverage.** `acp-poc/bridge/src/history.test.ts` (10 cases) exercises the reducer for tool-call lifecycle, delta accumulation, failure capture, plan replacement, pending permission lifecycle, and revert tail pruning. `acp-poc/bridge/src/plan-synth.test.ts` (7 cases) covers the `todowrite` → `plan` synthesis for happy path, malformed payloads, non-todowrite tools, running-state rejection, content[]-embedded JSON, unknown statuses, and empty todos. Run with `node --import tsx --test src/history.test.ts src/plan-synth.test.ts` from `acp-poc/bridge/`.
 
+## Transport follow-up — WebSocket port (2026-04-22)
+
+After this plan completed, the bridge was ported from HTTP POST `/rpc` + SSE `/events` + two side-channel HTTP endpoints to a single **WebSocket on `/ws`** (plan `docs/plans/2026-04-22-002-refactor-websocket-transport-plan.md`). All thirteen UI requirements remain satisfied with the same dispositions in the table above — the port is a transport-equivalence refactor, not a feature change. The full comparison of HTTP+SSE vs WebSockets (incrementally captured during implementation) lives in [`docs/solutions/best-practices/http-sse-vs-websockets-acp-bridge-2026-04-22.md`](../docs/solutions/best-practices/http-sse-vs-websockets-acp-bridge-2026-04-22.md). Highlights:
+
+- **Simpler CSRF invariant.** The POST-strict / GET-lenient Origin split documented in the companion learning was collapsed to one uniform policy — WebSocket handshakes always carry `Origin`, removing the asymmetry EventSource introduced.
+- **Richer close-code semantics.** Agent death (WS close `1001`) is now distinguishable from clean shutdown (`1000`) and abnormal drops — the browser's reconnect/banner decision reads directly from the close frame.
+- **New operational cost.** The browser now reimplements what `EventSource` auto-reconnect provided: retry, backoff, and post-reconnect hydration. For this PoC it is a one-shot retry plus a pre-hydration frame buffer (to prevent live notifications from racing the snapshot reply on a mid-turn reconnect).
+- **Net code delta.** Bridge shrank (~35 lines), browser grew (~50 lines), but the growth is protocol-visible logic rather than transport boilerplate.
+
+Run the post-port bridge with `npm run dev` in `acp-poc/bridge/` as before; the port is otherwise transparent to a user.
+
 **Not exercised by automated tests.** The HTML's state reducer is inspected by manual browser use; no Playwright harness is set up in this PoC. A future production implementation should stand up a browser-driven E2E check (the `docs/solutions/best-practices/headless-probe-vs-browser-parity-2026-04-22.md` learning applies).
 
 ---

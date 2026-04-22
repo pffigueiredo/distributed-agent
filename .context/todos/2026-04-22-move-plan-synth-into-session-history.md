@@ -1,11 +1,13 @@
 ---
 title: Move plan synthesis into SessionHistory.append() so index.ts stays at record-and-fan-out
 priority: p3
-status: ready
+status: pending
 source: ce-review lfg-run (maintainability-reviewer, 0.70)
 plan: docs/plans/2026-04-22-001-feat-acp-ui-requirements-plan.md
 component: acp-poc/bridge
 created: 2026-04-22
+downgraded: 2026-04-22
+downgrade_reason: "Out of plan 002 scope — plan 002 (WebSocket transport port) explicitly preserved SessionHistory unchanged. Re-triage in a follow-up pass."
 ---
 
 # Move plan synthesis into SessionHistory.append()

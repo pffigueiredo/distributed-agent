@@ -162,3 +162,26 @@ describe("origin middleware regression", () => {
 - Idempotent `session/new` (commit `111aa3d`) — prevents self-DoS on reload when paired with strict 409 on duplicate.
 - Over-broad credential-redaction regex swallowing `totalTokens` / `inputTokens`.
 - Probe-vs-browser harness asymmetry — `probe.ts` sent `Origin` on every request and masked this bug.
+
+## Follow-up (2026-04-22) — WebSocket port
+
+Plan 002 (`docs/plans/2026-04-22-002-refactor-websocket-transport-plan.md`) ported the bridge's browser-facing transport from HTTP + SSE to a single WebSocket on `/ws`. **The POST-strict / GET-lenient split documented above is no longer load-bearing and has been collapsed**:
+
+```ts
+// Current policy (post-WS-port):
+app.use("*", async (c, next) => {
+  const host = c.req.header("host");
+  if (!host || !ALLOWED_HOST.has(host)) return c.text("forbidden host", 403);
+  const origin = c.req.header("origin");
+  if (origin && !ALLOWED_ORIGIN.has(origin)) return c.text("forbidden origin", 403);
+  const pathname = new URL(c.req.url).pathname;
+  if (pathname !== "/" && !origin) return c.text("origin required", 403);
+  await next();
+});
+```
+
+**Why it is safe to collapse.** The whole reason for the split was that `EventSource` same-origin GETs omit `Origin` per the Fetch spec. After the port there is no `EventSource`. The browser's `GET /ws` upgrade request always carries `Origin` per [RFC 6455 §4.1](https://datatracker.ietf.org/doc/html/rfc6455#section-4.1), and the only remaining non-upgrade GET a browser issues is the `GET /` page load itself. One branch per condition; no transport-specific carve-outs.
+
+**What this means for this learning.** The design rule and review checklist above *still apply* to any project that mixes POST APIs with GET-based streaming transports (SSE, long-polling, downloads). If a project is WebSocket-only for its streaming channel, this bug class becomes structurally unreachable — document that explicitly rather than copying the split forward by habit.
+
+See `docs/solutions/best-practices/http-sse-vs-websockets-acp-bridge-2026-04-22.md` §Unit 6 for the full comparison.

@@ -958,31 +958,67 @@ debugClear.addEventListener("click", () => {
   debugEntriesEl.innerHTML = "";
 });
 
-// ---------- RPC + SSE ----------
-async function rpc(body) {
+// ---------- WebSocket transport ----------
+// One bidirectional channel carries every JSON-RPC frame. Requests the
+// browser sends are tracked in `pendingRpcs` by id so the ws.onmessage
+// handler can resolve the corresponding Promise when the reply arrives.
+// Notifications (no id) are fire-and-forget.
+let ws = null;
+const pendingRpcs = new Map(); // id → { resolve, reject, timer }
+
+// Default RPC timeout for control-plane calls (initialize, session/new,
+// bridge/get_history, bridge/revert, session/cancel). session/prompt can
+// run for many minutes on long turns and uses a dedicated longer timeout
+// below — otherwise a 120s client timeout would desync from the bridge's
+// turnInFlight flag (bridge keeps working; client rejects; retry gets
+// -32011 "a turn is already in flight"). See ws-heartbeat + prompt_async
+// notes in docs/solutions/best-practices/http-sse-vs-websockets-acp-bridge-2026-04-22.md.
+const RPC_TIMEOUT_MS = 120_000;
+const PROMPT_TIMEOUT_MS = 10 * 60_000;
+
+function timeoutForMethod(method) {
+  if (method === "session/prompt") return PROMPT_TIMEOUT_MS;
+  return RPC_TIMEOUT_MS;
+}
+
+function rpc(body) {
   logDebug("out", body);
-  let res;
-  try {
-    res = await fetch("/rpc", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-  } catch (err) {
-    logDebug("err", { error: err.message }, { request: body, error: err.message });
-    throw err;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    const err = new Error("websocket not open");
+    logDebug("err", { error: err.message }, { request: body });
+    return Promise.reject(err);
   }
-  if (res.status === 204) {
-    logDebug("in", { result: null, id: body.id }, { status: 204, request: body });
-    return null;
+  // Notifications (no id) are fire-and-forget.
+  if (body.id === undefined) {
+    ws.send(JSON.stringify(body));
+    return Promise.resolve(null);
   }
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    logDebug("err", json, { status: res.status, request: body, response: json });
-    throw new Error(json.error || `HTTP ${res.status}`);
+  const timeoutMs = timeoutForMethod(body.method);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingRpcs.delete(body.id);
+      const err = new Error(`rpc timeout for id=${body.id} method=${body.method}`);
+      logDebug("err", { error: err.message }, { request: body });
+      reject(err);
+    }, timeoutMs);
+    pendingRpcs.set(body.id, { resolve, reject, timer });
+    ws.send(JSON.stringify(body));
+  });
+}
+
+function resolvePendingRpc(frame) {
+  const entry = pendingRpcs.get(frame.id);
+  if (!entry) return false;
+  pendingRpcs.delete(frame.id);
+  clearTimeout(entry.timer);
+  if (frame.error) {
+    logDebug("err", frame, { response: frame });
+    entry.reject(new Error(frame.error.message || `rpc error ${frame.error.code}`));
+  } else {
+    logDebug("in", frame);
+    entry.resolve(frame.result ?? null);
   }
-  logDebug("in", json);
-  return json;
+  return true;
 }
 
 async function revertFromPart(partId, originalText) {
@@ -991,16 +1027,23 @@ async function revertFromPart(partId, originalText) {
     return;
   }
   try {
-    await fetch(`/sessions/${encodeURIComponent(state.sessionId)}/revert`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ partId }),
+    await rpc({
+      jsonrpc: "2.0",
+      id: nextRpcId(),
+      method: "bridge/revert",
+      params: { sessionId: state.sessionId, partId },
     });
     promptEl.value = originalText;
     promptEl.focus();
   } catch (err) {
     appendMeta(`revert failed: ${err.message}`, "err");
   }
+}
+
+let rpcIdCounter = 1000;
+function nextRpcId() {
+  rpcIdCounter += 1;
+  return rpcIdCounter;
 }
 
 function appendMeta(text, cls = "meta") {
@@ -1011,11 +1054,150 @@ function appendMeta(text, cls = "meta") {
   window.scrollTo(0, document.body.scrollHeight);
 }
 
+// Pre-hydration buffer. On a mid-turn reconnect the server can send
+// notifications on the new WS before the browser finishes hydrating from
+// `bridge/get_history` — applying them early would get clobbered when
+// hydration replaces state. Buffer everything non-reply until hydration
+// flips `hydrationComplete` to true, then drain.
+let hydrationComplete = false;
+const preHydrationFrames = [];
+
+// Open a WebSocket and wire its handlers. Resolves on the first `open` event,
+// rejects if `onclose` fires before `onopen`. One-shot retry with a 500ms
+// delay is handled inside `init()` so its caller sees either a wired-up
+// socket or the exited banner.
+function openWs() {
+  return new Promise((resolve, reject) => {
+    const sock = new WebSocket(
+      (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/ws",
+    );
+    let settled = false;
+    sock.addEventListener("open", () => {
+      settled = true;
+      ws = sock;
+      resolve(sock);
+    });
+    sock.addEventListener("message", (ev) => {
+      let frame;
+      try {
+        frame = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      // Reply to a browser-initiated request? Resolve its promise.
+      if (
+        frame.id !== undefined &&
+        (frame.result !== undefined || frame.error !== undefined) &&
+        !frame.method
+      ) {
+        if (resolvePendingRpc(frame)) return;
+        // Fall-through: unmatched reply (ignore).
+        return;
+      }
+      // Everything else is a notification or agent-initiated request.
+      logDebug("in", frame);
+      if (!hydrationComplete) {
+        preHydrationFrames.push(frame);
+        return;
+      }
+      applyFrame(frame);
+      render();
+    });
+    sock.addEventListener("close", (ev) => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`ws closed before open (code=${ev.code})`));
+        return;
+      }
+      handleWsClose(ev);
+    });
+    sock.addEventListener("error", () => {
+      // 'error' always precedes 'close'; let 'close' carry the reporting.
+    });
+  });
+}
+
+// Close-code policy:
+//   1000 (normal) → browser tab is closing, do nothing.
+//   1001 (going away) → bridge signalled agent death; show banner, no retry.
+//   anything else → one-shot reconnect after 500ms; if that fails, banner.
+let reconnectAttempted = false;
+function handleWsClose(ev) {
+  // Fail any in-flight RPCs so their callers unblock.
+  for (const [id, entry] of pendingRpcs) {
+    clearTimeout(entry.timer);
+    entry.reject(new Error(`ws closed (code=${ev.code})`));
+  }
+  pendingRpcs.clear();
+
+  if (ev.code === 1000) return;
+  if (ev.code === 1001) {
+    state.agentExited = true;
+    render();
+    return;
+  }
+  if (reconnectAttempted) {
+    state.agentExited = true;
+    render();
+    return;
+  }
+  reconnectAttempted = true;
+  hydrationComplete = false;
+  preHydrationFrames.length = 0;
+  appendMeta("[WS dropped — attempting one reconnect in 500ms…]");
+  setTimeout(() => {
+    openWs()
+      .then(async () => {
+        // On a successful reconnect, re-hydrate so the UI reflects any
+        // frames we missed while disconnected. The bridge holds the truth.
+        try {
+          if (state.sessionId) {
+            const snap = await rpc({
+              jsonrpc: "2.0",
+              id: nextRpcId(),
+              method: "bridge/get_history",
+              params: { sessionId: state.sessionId },
+            });
+            if (snap) hydrateFromSnapshot(snap);
+            hydrationComplete = true;
+            for (const frame of preHydrationFrames) applyFrame(frame);
+            preHydrationFrames.length = 0;
+            render();
+            // Reset the retry budget so a later drop gets its own
+            // one-shot attempt. Without this, any WS recovery would
+            // exhaust the single-attempt budget forever.
+            reconnectAttempted = false;
+            appendMeta("[reconnected]");
+          }
+        } catch (err) {
+          appendMeta(`reconnect hydration failed: ${err.message}`, "err");
+          state.agentExited = true;
+          render();
+        }
+      })
+      .catch((err) => {
+        appendMeta(`reconnect failed: ${err.message}`, "err");
+        state.agentExited = true;
+        render();
+      });
+  }, 500);
+}
+
 async function init() {
+  appendMeta("connecting…");
+  try {
+    await openWs();
+  } catch (err) {
+    appendMeta(`ws open failed: ${err.message}`, "err");
+    state.agentExited = true;
+    render();
+    return;
+  }
+
   appendMeta("initialize…");
   await rpc({
     jsonrpc: "2.0",
-    id: 1,
+    id: nextRpcId(),
     method: "initialize",
     params: {
       protocolVersion: 1,
@@ -1031,43 +1213,38 @@ async function init() {
   appendMeta("session/new…");
   const sess = await rpc({
     jsonrpc: "2.0",
-    id: 2,
+    id: nextRpcId(),
     method: "session/new",
     params: {},
   });
   state.sessionId = sess.sessionId;
   appendMeta(`sessionId=${state.sessionId}`);
 
-  // Hydrate from snapshot BEFORE opening SSE so the reducers never run
-  // against a half-populated state.
+  // Hydrate from snapshot. Over WS the snapshot arrives as a result frame
+  // on the same socket that streams subsequent notifications; by the time
+  // this resolves, any interleaved notifications are already queued in the
+  // browser's ws message event loop and will flow into the reducer after
+  // we return.
   try {
-    const snapRes = await fetch(
-      `/sessions/${encodeURIComponent(state.sessionId)}/history`,
-    );
-    if (snapRes.ok) {
-      const snap = await snapRes.json();
-      hydrateFromSnapshot(snap);
-    }
+    const snap = await rpc({
+      jsonrpc: "2.0",
+      id: nextRpcId(),
+      method: "bridge/get_history",
+      params: { sessionId: state.sessionId },
+    });
+    if (snap) hydrateFromSnapshot(snap);
   } catch (err) {
     appendMeta(`hydration failed: ${err.message}`, "err");
   }
 
-  render();
-
-  const es = new EventSource(
-    `/events?sessionId=${encodeURIComponent(state.sessionId)}`,
-  );
-  es.onmessage = (ev) => {
-    const frame = JSON.parse(ev.data);
-    logDebug("in", frame);
+  // Drain any notifications that arrived before hydration completed.
+  hydrationComplete = true;
+  for (const frame of preHydrationFrames) {
     applyFrame(frame);
-    render();
-  };
-  es.onerror = () => {
-    // Treat as unrecoverable for the PoC — browsers reconnect but the bridge
-    // may not have the session any longer.
-    appendMeta("[SSE disconnected — reload the page to reconnect]", "err");
-  };
+  }
+  preHydrationFrames.length = 0;
+
+  render();
 }
 
 // ---------- Event wiring ----------

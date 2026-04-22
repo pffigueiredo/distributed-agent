@@ -5,12 +5,16 @@
 //   happy        — run one clean prompt end-to-end
 //   cancel       — send a prompt, cancel mid-turn, report time to last update
 //   kill         — send a prompt, kill opencode mid-turn, report time to death frame
-//   adversarial  — exercise 400/409 paths
+//   adversarial  — exercise the error paths (fabricated id, concurrent prompt, duplicate session)
 //   all          — happy + cancel + kill + adversarial (in that order, separate runs)
-export {};
+//
+// After the WS port there is only one transport: the probe opens one
+// WebSocket, uses an id-keyed pending-promise map to correlate replies,
+// and pushes notifications onto a subscriber callback.
+import { WebSocket } from "ws";
 
 const PORT = Number(process.env.PORT ?? 3001);
-const BASE = `http://127.0.0.1:${PORT}`;
+const WS_URL = `ws://127.0.0.1:${PORT}/ws`;
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const HOST_HDR = `127.0.0.1:${PORT}`;
 
@@ -18,82 +22,114 @@ const PROMPT =
   "list the files in the current directory and summarize what this project looks like";
 
 interface RpcOk<T = unknown> { kind: "ok"; value: T }
-interface RpcErr { kind: "err"; status: number; body: unknown }
+interface RpcErr { kind: "err"; code: number; message: string }
 type RpcResult<T> = RpcOk<T> | RpcErr;
 
-async function rpc<T>(body: unknown): Promise<RpcResult<T>> {
-  const res = await fetch(`${BASE}/rpc`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Origin: ORIGIN,
-      Host: HOST_HDR,
-    },
-    body: JSON.stringify(body),
+type NotifyHandler = (frame: Record<string, unknown>, t: number) => void | Promise<void>;
+
+interface ProbeClient {
+  rpc<T>(body: unknown): Promise<RpcResult<T>>;
+  send(body: unknown): void; // notification — fire-and-forget, no id
+  onNotify(handler: NotifyHandler): void;
+  close(): Promise<void>;
+}
+
+// Match the browser's handshake shape (same Host + Origin headers) so the
+// probe exercises the same auth path a real browser would — see
+// docs/solutions/best-practices/headless-probe-vs-browser-parity-2026-04-22.md.
+async function openProbeWs(): Promise<ProbeClient> {
+  const ws = new WebSocket(WS_URL, {
+    headers: { Host: HOST_HDR, Origin: ORIGIN },
   });
-  if (res.status === 204) return { kind: "ok", value: null as T };
-  const text = await res.text();
-  const json = text ? JSON.parse(text) : null;
-  if (!res.ok) return { kind: "err", status: res.status, body: json };
-  return { kind: "ok", value: json as T };
+  await new Promise<void>((resolve, reject) => {
+    const onOpen = () => {
+      ws.off("error", onErr);
+      resolve();
+    };
+    const onErr = (err: Error) => {
+      ws.off("open", onOpen);
+      reject(err);
+    };
+    ws.once("open", onOpen);
+    ws.once("error", onErr);
+  });
+
+  const pending = new Map<
+    string | number,
+    { resolve: (r: RpcResult<unknown>) => void }
+  >();
+  const notifyHandlers: NotifyHandler[] = [];
+  let idCounter = 1000;
+
+  ws.on("message", (data) => {
+    let frame: Record<string, unknown>;
+    try {
+      frame = JSON.parse(data.toString("utf8"));
+    } catch {
+      return;
+    }
+    const hasMethod = typeof frame.method === "string";
+    const hasId = frame.id !== undefined;
+    const hasReply =
+      frame.result !== undefined || frame.error !== undefined;
+
+    if (hasId && hasReply && !hasMethod) {
+      const entry = pending.get(frame.id as string | number);
+      if (entry) {
+        pending.delete(frame.id as string | number);
+        if (frame.error) {
+          const e = frame.error as { code?: number; message?: string };
+          entry.resolve({
+            kind: "err",
+            code: typeof e?.code === "number" ? e.code : -32000,
+            message: String(e?.message ?? "error"),
+          });
+        } else {
+          entry.resolve({ kind: "ok", value: frame.result });
+        }
+      }
+      return;
+    }
+    const t = Date.now();
+    for (const h of notifyHandlers) void h(frame, t);
+  });
+
+  return {
+    rpc<T>(body: unknown) {
+      const b = body as Record<string, unknown>;
+      const id = b.id ?? ++idCounter;
+      b.id = id;
+      return new Promise<RpcResult<T>>((resolve) => {
+        pending.set(id as string | number, {
+          resolve: resolve as (r: RpcResult<unknown>) => void,
+        });
+        ws.send(JSON.stringify(b));
+      });
+    },
+    send(body: unknown) {
+      ws.send(JSON.stringify(body));
+    },
+    onNotify(handler: NotifyHandler) {
+      notifyHandlers.push(handler);
+    },
+    close() {
+      return new Promise<void>((resolve) => {
+        ws.once("close", () => resolve());
+        ws.close(1000, "probe-done");
+      });
+    },
+  };
 }
 
 function unwrap<T>(r: RpcResult<T>, ctx: string): T {
   if (r.kind === "ok") return r.value;
-  throw new Error(
-    `${ctx} failed: HTTP ${r.status} ${JSON.stringify(r.body)}`,
-  );
+  throw new Error(`${ctx} failed: code=${r.code} ${r.message}`);
 }
 
-async function openEvents(
-  sessionId: string,
-  onFrame: (f: unknown, t: number) => void,
-  abort: AbortController,
-): Promise<() => void> {
-  const res = await fetch(
-    `${BASE}/events?sessionId=${encodeURIComponent(sessionId)}`,
-    {
-      headers: { Origin: ORIGIN, Host: HOST_HDR },
-      signal: abort.signal,
-    },
-  );
-  if (!res.ok) throw new Error(`SSE open failed: HTTP ${res.status}`);
-  const reader = res.body!.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  (async () => {
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) return;
-        buf += decoder.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-          const block = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          for (const line of block.split("\n")) {
-            if (line.startsWith(":")) continue; // SSE comment
-            if (!line.startsWith("data: ")) continue;
-            try {
-              onFrame(JSON.parse(line.slice(6)), Date.now());
-            } catch {
-              /* ignore malformed */
-            }
-          }
-        }
-      }
-    } catch {
-      // aborted or connection closed
-    }
-  })();
-  return () => abort.abort();
-}
-
-async function initAndNew(): Promise<string> {
+async function initAndNew(c: ProbeClient): Promise<string> {
   unwrap(
-    await rpc({
+    await c.rpc({
       jsonrpc: "2.0",
-      id: 1,
       method: "initialize",
       params: {
         protocolVersion: 1,
@@ -106,9 +142,8 @@ async function initAndNew(): Promise<string> {
     "initialize",
   );
   const sess = unwrap<{ sessionId: string }>(
-    await rpc({
+    await c.rpc({
       jsonrpc: "2.0",
-      id: 2,
       method: "session/new",
       params: {},
     }),
@@ -117,8 +152,13 @@ async function initAndNew(): Promise<string> {
   return sess.sessionId;
 }
 
-async function replyPermission(id: number | string): Promise<void> {
-  await rpc({
+async function replyPermission(
+  c: ProbeClient,
+  id: number | string,
+): Promise<void> {
+  // Agent replies are `{id, result}` frames — no method. The bridge
+  // recognizes them by shape.
+  c.send({
     jsonrpc: "2.0",
     id,
     result: { outcome: { outcome: "selected", optionId: "allow_once" } },
@@ -127,20 +167,19 @@ async function replyPermission(id: number | string): Promise<void> {
 
 async function modeHappy(): Promise<void> {
   console.log("\n=== HAPPY PATH ===");
-  const sessionId = await initAndNew();
-  console.log(`sessionId=${sessionId}`);
+  const c = await openProbeWs();
 
   let lastUpdateAt = 0;
   let chunkCount = 0;
   let toolCallCount = 0;
   let permissionCount = 0;
-  let permissionTimings: number[] = [];
-  const abort = new AbortController();
+  const permissionTimings: number[] = [];
 
-  await openEvents(sessionId, async (frame: any, t: number) => {
+  c.onNotify(async (frame, t) => {
     if (frame.method === "session/update") {
       lastUpdateAt = t;
-      const kind = frame.params?.update?.sessionUpdate;
+      const kind = (frame.params as { update?: { sessionUpdate?: string } })
+        ?.update?.sessionUpdate;
       if (kind === "agent_message_chunk") chunkCount++;
       else if (kind === "tool_call") toolCallCount++;
     } else if (
@@ -149,16 +188,18 @@ async function modeHappy(): Promise<void> {
     ) {
       permissionCount++;
       const permAt = Date.now();
-      await replyPermission(frame.id);
+      await replyPermission(c, frame.id as number | string);
       permissionTimings.push(Date.now() - permAt);
     }
-  }, abort);
+  });
+
+  const sessionId = await initAndNew(c);
+  console.log(`sessionId=${sessionId}`);
 
   const t0 = Date.now();
   const res = unwrap<{ stopReason?: string }>(
-    await rpc({
+    await c.rpc({
       jsonrpc: "2.0",
-      id: Date.now(),
       method: "session/prompt",
       params: { sessionId, prompt: [{ type: "text", text: PROMPT }] },
     }),
@@ -166,43 +207,41 @@ async function modeHappy(): Promise<void> {
   );
   const turnMs = Date.now() - t0;
 
-  abort.abort();
+  await c.close();
   console.log(
-    `happy: stopReason=${res.stopReason} turnMs=${turnMs} chunks=${chunkCount} toolCalls=${toolCallCount} permissions=${permissionCount} permReplyMs=${permissionTimings.join(",")}`,
+    `happy: stopReason=${res.stopReason} turnMs=${turnMs} chunks=${chunkCount} toolCalls=${toolCallCount} permissions=${permissionCount} permReplyMs=${permissionTimings.join(",")} lastUpdateAt=${lastUpdateAt}`,
   );
 }
 
 async function modeCancel(): Promise<void> {
   console.log("\n=== CANCEL PROBE ===");
-  const sessionId = await initAndNew();
+  const c = await openProbeWs();
 
   let lastUpdateAt = 0;
-  let cancelSentAt = 0;
-  const abort = new AbortController();
-  await openEvents(sessionId, (frame: any, t: number) => {
+  c.onNotify((frame, t) => {
     if (frame.method === "session/update") lastUpdateAt = t;
-  }, abort);
+  });
 
-  const promptPromise = rpc<{ stopReason?: string }>({
+  const sessionId = await initAndNew(c);
+
+  const promptPromise = c.rpc<{ stopReason?: string }>({
     jsonrpc: "2.0",
-    id: Date.now(),
     method: "session/prompt",
     params: { sessionId, prompt: [{ type: "text", text: PROMPT }] },
   });
 
-  // Wait until we see at least one session/update, then cancel.
   for (let i = 0; i < 50; i++) {
     if (lastUpdateAt > 0) break;
     await new Promise((r) => setTimeout(r, 200));
   }
   if (lastUpdateAt === 0) {
     console.log("cancel: no updates before timeout — skipping");
-    abort.abort();
+    await c.close();
     return;
   }
 
-  cancelSentAt = Date.now();
-  await rpc({
+  const cancelSentAt = Date.now();
+  c.send({
     jsonrpc: "2.0",
     method: "session/cancel",
     params: { sessionId },
@@ -210,75 +249,70 @@ async function modeCancel(): Promise<void> {
 
   const final = await promptPromise;
   const lastFinalAt = Date.now();
-  const cancelToLastUpdate = lastFinalAt - cancelSentAt;
+  const cancelToPromptReturn = lastFinalAt - cancelSentAt;
 
-  abort.abort();
+  await c.close();
   const stopReason =
-    final.kind === "ok" ? final.value?.stopReason : `err:${final.status}`;
+    final.kind === "ok"
+      ? (final.value as { stopReason?: string })?.stopReason
+      : `err:${final.code}`;
   console.log(
-    `cancel: stopReason=${stopReason} cancelSent→promptReturned=${cancelToLastUpdate}ms cancelSent→lastUpdate=${
-      lastUpdateAt - cancelSentAt
-    }ms`,
+    `cancel: stopReason=${stopReason} cancelSent→promptReturned=${cancelToPromptReturn}ms cancelSent→lastUpdate=${lastUpdateAt - cancelSentAt}ms`,
   );
 }
 
 async function modeKill(): Promise<void> {
   console.log("\n=== KILL PROBE ===");
-  const sessionId = await initAndNew();
+  const c = await openProbeWs();
 
-  let killedAt = 0;
   let deathFrameAt = 0;
   let firstUpdateAt = 0;
-  const abort = new AbortController();
-  await openEvents(sessionId, (frame: any, t: number) => {
+  c.onNotify((frame, t) => {
     if (frame.method === "bridge/agent_died") {
       if (deathFrameAt === 0) deathFrameAt = t;
     } else if (frame.method === "session/update" && firstUpdateAt === 0) {
       firstUpdateAt = t;
     }
-  }, abort);
+  });
 
-  const promptPromise = rpc<{ stopReason?: string }>({
+  const sessionId = await initAndNew(c);
+
+  const promptPromise = c.rpc<{ stopReason?: string }>({
     jsonrpc: "2.0",
-    id: Date.now(),
     method: "session/prompt",
     params: { sessionId, prompt: [{ type: "text", text: PROMPT }] },
   });
 
-  // Wait until at least one update arrives (so we're mid-turn) then kill opencode.
   for (let i = 0; i < 50; i++) {
     if (firstUpdateAt > 0) break;
     await new Promise((r) => setTimeout(r, 200));
   }
   if (firstUpdateAt === 0) {
     console.log("kill: no updates before timeout — skipping");
-    abort.abort();
+    await c.close();
     return;
   }
 
-  // Find and kill the opencode subprocess.
   const { execSync } = await import("node:child_process");
   const pgrep = execSync("pgrep -f 'opencode acp'").toString().trim().split("\n");
   if (pgrep.length === 0) {
     console.log("kill: no opencode PID found");
-    abort.abort();
+    await c.close();
     return;
   }
-  killedAt = Date.now();
+  const killedAt = Date.now();
   for (const pid of pgrep) execSync(`kill -9 ${pid}`);
   console.log(`kill: sent SIGKILL to pids ${pgrep.join(",")} at ${killedAt}`);
 
   const final = await promptPromise;
   const finalAt = Date.now();
 
-  // Give the death frame a short window to arrive if it hasn't yet.
   if (deathFrameAt === 0) {
     for (let i = 0; i < 20; i++) {
       if (deathFrameAt > 0) break;
       await new Promise((r) => setTimeout(r, 100));
     }
   }
-  abort.abort();
 
   const killToDeathFrame = deathFrameAt === 0 ? -1 : deathFrameAt - killedAt;
   const killToPromptReturn = finalAt - killedAt;
@@ -289,61 +323,66 @@ async function modeKill(): Promise<void> {
 
 async function modeAdversarial(): Promise<void> {
   console.log("\n=== ADVERSARIAL PROBE ===");
-  const sessionId = await initAndNew();
+  const c = await openProbeWs();
+  const sessionId = await initAndNew(c);
 
-  // 1. Reply with a fabricated id — should 400.
-  const fabricated = await rpc({
+  // 1. Reply with a fabricated id — should error.
+  const fabricated = await c.rpc({
     jsonrpc: "2.0",
     id: 99999999,
     result: { outcome: { outcome: "selected", optionId: "allow_once" } },
   });
+  // Note: after the WS port there is no HTTP status for this reply. The
+  // bridge returns a JSON-RPC error frame with code -32602.
   console.log(
     `adversarial.fabricated_id: ${
-      fabricated.kind === "err" ? fabricated.status : "UNEXPECTED_200"
-    } — ${JSON.stringify((fabricated as any).body ?? (fabricated as any).value).slice(0, 120)}`,
+      fabricated.kind === "err" ? `code=${fabricated.code}` : "UNEXPECTED_OK"
+    } — ${fabricated.kind === "err" ? fabricated.message : JSON.stringify(fabricated.value).slice(0, 120)}`,
   );
 
-  // 2. Concurrent session/prompt — second should 409.
-  const first = rpc({
+  // 2. Concurrent session/prompt — second should error with turn-in-flight.
+  const first = c.rpc({
     jsonrpc: "2.0",
-    id: Date.now(),
     method: "session/prompt",
     params: { sessionId, prompt: [{ type: "text", text: PROMPT }] },
   });
-  // Small delay to let the first actually start.
   await new Promise((r) => setTimeout(r, 100));
-  const second = await rpc({
+  const second = await c.rpc({
     jsonrpc: "2.0",
-    id: Date.now() + 1,
     method: "session/prompt",
     params: { sessionId, prompt: [{ type: "text", text: "hi" }] },
   });
   console.log(
     `adversarial.concurrent_prompt: ${
-      second.kind === "err" ? second.status : "UNEXPECTED_200"
-    } — ${JSON.stringify((second as any).body ?? (second as any).value).slice(0, 120)}`,
+      second.kind === "err" ? `code=${second.code}` : "UNEXPECTED_OK"
+    } — ${second.kind === "err" ? second.message : JSON.stringify(second.value).slice(0, 120)}`,
   );
 
-  // 3. Second session/new — should 409.
-  const dupSess = await rpc({
+  // 3. Second session/new — bridge's idempotency returns the cached session.
+  // (That was 409 over HTTP; over WS it is a successful idempotent result
+  // because handing a fresh 409 back would require a different error shape
+  // and the semantic is better served by idempotency.)
+  const dupSess = await c.rpc({
     jsonrpc: "2.0",
-    id: 77,
     method: "session/new",
     params: {},
   });
   console.log(
     `adversarial.second_session_new: ${
-      dupSess.kind === "err" ? dupSess.status : "UNEXPECTED_200"
-    } — ${JSON.stringify((dupSess as any).body ?? (dupSess as any).value).slice(0, 120)}`,
+      dupSess.kind === "ok"
+        ? `ok — idempotent return of same sessionId`
+        : `code=${dupSess.code} ${dupSess.message}`
+    }`,
   );
 
   // 4. Cancel the first prompt so the bridge cleans up.
-  await rpc({
+  c.send({
     jsonrpc: "2.0",
     method: "session/cancel",
     params: { sessionId },
   });
   await first;
+  await c.close();
 }
 
 const mode = process.argv[2] ?? "happy";
