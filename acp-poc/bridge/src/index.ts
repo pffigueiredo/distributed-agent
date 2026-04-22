@@ -5,9 +5,11 @@ import type { IncomingMessage } from "node:http";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createActor } from "xstate";
 import { spawnAcp, type AcpStdio } from "./acp-stdio.ts";
-import { SessionHistory, type ToolCall } from "./history.ts";
+import { type ToolCall } from "./history.ts";
 import { synthesizeFromToolUpdate } from "./plan-synth.ts";
+import { sessionMachine } from "./machines/session-machine.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(here, "../..");
@@ -42,40 +44,54 @@ const ERR_NO_SESSION = -32010;
 const ERR_TURN_IN_FLIGHT = -32011;
 
 // ----- Shared per-process single-session state -----
-interface Session {
-  id: string;
-  turnInFlight: boolean;
-  wsClients: Set<WebSocket>;
-  newResponse: unknown;
-  history: SessionHistory;
-  // Set to true when a real `sessionUpdate: "plan"` arrives from the agent
-  // this turn. Suppresses bridge-side todowrite synthesis so the real frame
-  // isn't clobbered by a sparser synthesized one.
-  sawRealPlanThisTurn: boolean;
-}
-
-let activeSession: Session | null = null;
+//
+// Session lifecycle, turn-in-flight guard, plan-synth gating, and the
+// in-flight `session/new` concurrency interlock all live in the session
+// machine. See acp-poc/bridge/src/machines/session-machine.ts.
+const sessionActor = createActor(sessionMachine).start();
 let acp: AcpStdio | null = null;
 
-// In-flight session/new guard. Without this, two WS clients that call
-// session/new concurrently both see `activeSession === null` at the entry
-// check, both dispatch to opencode, and opencode allocates two sessions —
-// only the last one wins in `activeSession` and the first caller's reply
-// carries a stale sessionId. Stashing the in-flight Promise here lets
-// concurrent callers await the same result and end up attached to the
-// same session. Cleared (set back to null) in both the success and
-// failure paths so a later session/new (after agent death or teardown)
-// isn't blocked forever.
-let sessionNewInFlight: Promise<unknown> | null = null;
+// Helpers that read the current machine snapshot. The actor API is
+// reactive — we subscribe for state-transition events where we need them,
+// and use these reads for one-shot guards in request handlers.
+function isActive(): boolean {
+  return sessionActor.getSnapshot().matches("active");
+}
 
-function fanOut(session: Session, frame: unknown): void {
+function fanOut(frame: unknown): void {
+  const snap = sessionActor.getSnapshot();
+  if (!snap.matches("active") || !snap.context.history) return;
   // Record into history before fan-out so a race between append + new
   // WS client hydration can't lose a frame.
-  session.history.append(frame as Parameters<SessionHistory["append"]>[0]);
+  snap.context.history.append(
+    frame as Parameters<NonNullable<typeof snap.context.history>["append"]>[0],
+  );
   const line = JSON.stringify(frame);
-  for (const ws of session.wsClients) {
+  for (const ws of snap.context.wsClients) {
     if (ws.readyState === ws.OPEN) ws.send(line);
   }
+}
+
+// Wait until the machine transitions into a state the predicate accepts
+// (or we've already arrived). Used by concurrent `session/new` callers
+// that missed the initial `SESSION_NEW_REQUESTED` and need to piggyback
+// on the first caller's eventual `SESSION_NEW_SETTLED` / `SESSION_NEW_FAILED`.
+function waitForSessionState(
+  predicate: (snap: ReturnType<typeof sessionActor.getSnapshot>) => boolean,
+): Promise<ReturnType<typeof sessionActor.getSnapshot>> {
+  return new Promise((resolve) => {
+    const snap = sessionActor.getSnapshot();
+    if (predicate(snap)) {
+      resolve(snap);
+      return;
+    }
+    const sub = sessionActor.subscribe((next) => {
+      if (predicate(next)) {
+        sub.unsubscribe();
+        resolve(next);
+      }
+    });
+  });
 }
 
 function acpEnsure(): AcpStdio {
@@ -84,31 +100,44 @@ function acpEnsure(): AcpStdio {
   acp = a;
 
   a.onNotification((method, params) => {
-    const frame = { jsonrpc: "2.0", method, params };
-    if (!activeSession) return;
+    const snap = sessionActor.getSnapshot();
+    if (!snap.matches("active") || !snap.context.history) return;
     const pSessionId =
       (params as { sessionId?: string } | undefined)?.sessionId;
-    if (pSessionId && pSessionId !== activeSession.id) return;
+    if (pSessionId && pSessionId !== snap.context.sessionId) return;
 
-    fanOut(activeSession, frame);
+    const frame = { jsonrpc: "2.0", method, params };
+    fanOut(frame);
 
     if (method === "session/update") {
       const update = (params as { update?: Record<string, unknown> } | undefined)
         ?.update;
       if (update?.sessionUpdate === "plan") {
-        activeSession.sawRealPlanThisTurn = true;
+        // Flip planSynthFSM → realPlanSeen so the branch below drops any
+        // subsequent synthesis this turn. Gated on `turnFSM.inFlight` so a
+        // late plan frame arriving after `PROMPT_SETTLED` doesn't latch
+        // `realPlanSeen` into the next turn and wrongly suppress synthesis.
+        if (
+          sessionActor
+            .getSnapshot()
+            .matches({ active: { turnFSM: "inFlight" } })
+        ) {
+          sessionActor.send({ type: "REAL_PLAN_FRAME" });
+        }
       }
-      if (
-        update?.sessionUpdate === "tool_call_update" &&
-        !activeSession.sawRealPlanThisTurn
-      ) {
+      const planSeen = sessionActor
+        .getSnapshot()
+        .matches({ active: { planSynthFSM: "realPlanSeen" } });
+      if (update?.sessionUpdate === "tool_call_update" && !planSeen) {
         const toolCallId = update.toolCallId as string | undefined;
-        const snap = activeSession.history.snapshot();
+        const historySnap = snap.context.history.snapshot();
         const tc = toolCallId
-          ? snap.toolCalls.find((c: ToolCall) => c.toolCallId === toolCallId)
+          ? historySnap.toolCalls.find(
+              (c: ToolCall) => c.toolCallId === toolCallId,
+            )
           : undefined;
         const synth = synthesizeFromToolUpdate(
-          activeSession.id,
+          snap.context.sessionId!,
           update as unknown as Parameters<typeof synthesizeFromToolUpdate>[1],
           tc
             ? {
@@ -124,7 +153,7 @@ function acpEnsure(): AcpStdio {
             method: "session/update",
             params: synth,
           };
-          fanOut(activeSession, planFrame);
+          fanOut(planFrame);
         }
       }
     }
@@ -150,20 +179,21 @@ function acpEnsure(): AcpStdio {
       return;
     }
 
+    if (!isActive()) return;
     const frame = { jsonrpc: "2.0", id, method, params };
-    if (!activeSession) return;
-    fanOut(activeSession, frame);
+    fanOut(frame);
   });
 
   a.onDeath(() => {
-    if (activeSession) {
+    const snap = sessionActor.getSnapshot();
+    if (snap.matches("active")) {
       const frame = {
         jsonrpc: "2.0",
         method: "bridge/agent_died",
         params: { error: "agent_subprocess_died" },
       };
       const line = JSON.stringify(frame);
-      for (const ws of activeSession.wsClients) {
+      for (const ws of snap.context.wsClients) {
         if (ws.readyState === ws.OPEN) {
           ws.send(line);
           // Close code 1001 = going away. Browser's onclose handler uses
@@ -172,7 +202,7 @@ function acpEnsure(): AcpStdio {
           ws.close(1001, "agent_subprocess_died");
         }
       }
-      activeSession = null;
+      sessionActor.send({ type: "AGENT_DIED" });
     }
     acp = null;
   });
@@ -270,18 +300,18 @@ const WS_PING_INTERVAL_MS = 20_000;
 const wsIsAlive = new WeakMap<WebSocket, boolean>();
 
 const pingInterval = setInterval(() => {
-  for (const session of activeSession ? [activeSession] : []) {
-    for (const ws of session.wsClients) {
-      const alive = wsIsAlive.get(ws) !== false;
-      if (!alive) {
-        // Peer missed the prior pong window. Terminate so the browser's
-        // onclose handler fires and its reconnect path re-establishes.
-        ws.terminate();
-        continue;
-      }
-      wsIsAlive.set(ws, false);
-      ws.ping();
+  const snap = sessionActor.getSnapshot();
+  if (!snap.matches("active")) return;
+  for (const ws of snap.context.wsClients) {
+    const alive = wsIsAlive.get(ws) !== false;
+    if (!alive) {
+      // Peer missed the prior pong window. Terminate so the browser's
+      // onclose handler fires and its reconnect path re-establishes.
+      ws.terminate();
+      continue;
     }
+    wsIsAlive.set(ws, false);
+    ws.ping();
   }
 }, WS_PING_INTERVAL_MS);
 // Allow Node to exit if this is the only pending work (tests, CI).
@@ -293,16 +323,18 @@ wss.on("connection", (ws: WebSocket) => {
     wsIsAlive.set(ws, true);
   });
 
-  // If a session already exists (e.g. second tab attached, or this is a
-  // reconnect), attach immediately. Otherwise the `session/new` handler
-  // below will populate wsClients.
-  if (activeSession) {
-    activeSession.wsClients.add(ws);
-    // Re-issue outstanding permission requests to the new client, keyed by
-    // their original id. The browser replies by id and the agent consumes
-    // it as if no reconnect happened. Literal move of the code that used
-    // to live in the SSE stream's `start` closure.
-    for (const pr of activeSession.history.getPendingPermissions()) {
+  // Attach this socket to the session machine. The machine keeps a set of
+  // WS clients in its context, which `fanOut` iterates. Works in any state
+  // (a client may open before session/new returns); fan-out is gated on
+  // `matches("active")` separately.
+  sessionActor.send({ type: "WS_CLIENT_ATTACHED", ws });
+
+  // Re-issue outstanding permission requests to the new client, keyed by
+  // their original id. The browser replies by id and the agent consumes
+  // it as if no reconnect happened.
+  const snap = sessionActor.getSnapshot();
+  if (snap.matches("active") && snap.context.history) {
+    for (const pr of snap.context.history.getPendingPermissions()) {
       ws.send(
         JSON.stringify({
           jsonrpc: "2.0",
@@ -324,7 +356,7 @@ wss.on("connection", (ws: WebSocket) => {
 
   ws.on("close", () => {
     wsIsAlive.delete(ws);
-    if (activeSession) activeSession.wsClients.delete(ws);
+    sessionActor.send({ type: "WS_CLIENT_DETACHED", ws });
   });
 });
 
@@ -381,7 +413,10 @@ async function handleWsMessage(ws: WebSocket, text: string): Promise<void> {
     } else {
       a.replyToAgentRequest(f.id, f.result);
     }
-    if (activeSession) activeSession.history.resolvePermission(f.id);
+    const replySnap = sessionActor.getSnapshot();
+    if (replySnap.matches("active") && replySnap.context.history) {
+      replySnap.context.history.resolvePermission(f.id);
+    }
     return;
   }
 
@@ -399,30 +434,38 @@ async function handleWsMessage(ws: WebSocket, text: string): Promise<void> {
 
   // Bridge-proprietary methods.
   if (f.method === "bridge/get_history") {
-    if (!activeSession) {
+    const snap = sessionActor.getSnapshot();
+    if (!snap.matches("active") || !snap.context.history) {
       wsError(ws, f.id, ERR_NO_SESSION, "no active session");
       return;
     }
     const p = f.params as { sessionId?: string } | undefined;
-    if (p?.sessionId && p.sessionId !== activeSession.id) {
+    if (p?.sessionId && p.sessionId !== snap.context.sessionId) {
       wsError(ws, f.id, ERR_INVALID_PARAMS, "sessionId does not match active session");
       return;
     }
-    wsResult(ws, f.id, activeSession.history.snapshot());
+    // `turnInFlight` is sourced from the session machine (not SessionHistory,
+    // which is pure reducer state) so a browser reconnecting mid-turn can
+    // reconstruct Send/Cancel enablement and its own turn machine state.
+    wsResult(ws, f.id, {
+      ...snap.context.history.snapshot(),
+      turnInFlight: snap.matches({ active: { turnFSM: "inFlight" } }),
+    });
     return;
   }
 
   if (f.method === "bridge/revert") {
-    if (!activeSession) {
+    const snap = sessionActor.getSnapshot();
+    if (!snap.matches("active") || !snap.context.history) {
       wsError(ws, f.id, ERR_NO_SESSION, "no active session");
       return;
     }
-    if (activeSession.turnInFlight) {
+    if (snap.matches({ active: { turnFSM: "inFlight" } })) {
       wsError(ws, f.id, ERR_TURN_IN_FLIGHT, "cannot revert while a turn is in flight");
       return;
     }
     const p = f.params as { sessionId?: string; partId?: string } | undefined;
-    if (p?.sessionId && p.sessionId !== activeSession.id) {
+    if (p?.sessionId && p.sessionId !== snap.context.sessionId) {
       wsError(ws, f.id, ERR_INVALID_PARAMS, "sessionId does not match active session");
       return;
     }
@@ -435,13 +478,13 @@ async function handleWsMessage(ws: WebSocket, text: string): Promise<void> {
       wsError(ws, f.id, ERR_INVALID_PARAMS, "partId too long");
       return;
     }
-    const removed = activeSession.history.removeFromPart(partId);
+    const removed = snap.context.history.removeFromPart(partId);
     for (const rPartId of removed) {
       const removedFrame = {
         jsonrpc: "2.0",
         method: "session/update",
         params: {
-          sessionId: activeSession.id,
+          sessionId: snap.context.sessionId,
           update: {
             sessionUpdate: "x_part_removed",
             partId: rPartId,
@@ -451,7 +494,7 @@ async function handleWsMessage(ws: WebSocket, text: string): Promise<void> {
       // Broadcast to every attached client (not just the caller) — revert
       // affects shared session state.
       const line = JSON.stringify(removedFrame);
-      for (const c of activeSession.wsClients) {
+      for (const c of snap.context.wsClients) {
         if (c.readyState === c.OPEN) c.send(line);
       }
     }
@@ -459,34 +502,49 @@ async function handleWsMessage(ws: WebSocket, text: string): Promise<void> {
     return;
   }
 
-  // session/prompt — turn-in-flight-guarded request.
+  // session/prompt — turn-in-flight-guarded request. The machine's
+  // `turnFSM` enforces mutual exclusion; we gate both on matches() and
+  // inside the finally block so a failure still releases the turn.
   if (f.method === "session/prompt") {
-    if (!activeSession) {
+    const preSnap = sessionActor.getSnapshot();
+    if (!preSnap.matches("active")) {
       wsError(ws, f.id, ERR_NO_SESSION, "no active session");
       return;
     }
     const params = f.params as { sessionId?: string } | undefined;
-    if (params?.sessionId && params.sessionId !== activeSession.id) {
+    if (params?.sessionId && params.sessionId !== preSnap.context.sessionId) {
       wsError(ws, f.id, ERR_INVALID_PARAMS, "sessionId does not match active session");
       return;
     }
-    if (activeSession.turnInFlight) {
+    if (preSnap.matches({ active: { turnFSM: "inFlight" } })) {
       wsError(ws, f.id, ERR_TURN_IN_FLIGHT, "a turn is already in flight");
       return;
     }
-    activeSession.turnInFlight = true;
-    activeSession.sawRealPlanThisTurn = false;
+    sessionActor.send({ type: "PROMPT_STARTED" });
     try {
       const result = await a.sendRequest(f.method, f.params);
       wsResult(ws, f.id, result);
     } catch (err) {
       wsError(ws, f.id, ERR_SERVER, (err as Error).message);
     } finally {
-      if (activeSession) {
-        activeSession.turnInFlight = false;
+      // The machine resets `planSynthFSM` to `awaitingSignal` on this
+      // event, so the next turn starts fresh. If AGENT_DIED raced ahead,
+      // the send is a no-op (noSession has no PROMPT_SETTLED handler).
+      sessionActor.send({ type: "PROMPT_SETTLED" });
+      const postSnap = sessionActor.getSnapshot();
+      if (postSnap.matches("active") && postSnap.context.history) {
         // End-of-turn boundary: force the next message-chunk delta to mint
         // a fresh part instead of merging into the turn's trailing message.
-        activeSession.history.resetActiveParts();
+        postSnap.context.history.resetActiveParts();
+        // Broadcast turn settlement so every attached browser can drop its
+        // turnActor back to idle. The `session/prompt` reply above only
+        // goes to the initiating WS; a browser that reconnected mid-turn
+        // would otherwise have no way to learn the turn is done.
+        fanOut({
+          jsonrpc: "2.0",
+          method: "bridge/turn_settled",
+          params: { sessionId: postSnap.context.sessionId },
+        });
       }
     }
     return;
@@ -494,65 +552,9 @@ async function handleWsMessage(ws: WebSocket, text: string): Promise<void> {
 
   // session/new — idempotent; attaches this WS to the session so it
   // receives fan-out frames for the rest of the session. Concurrent
-  // callers share the same in-flight sendRequest via `sessionNewInFlight`.
+  // callers all observe the same sessionActor state transitions.
   if (f.method === "session/new") {
-    if (activeSession) {
-      activeSession.wsClients.add(ws);
-      wsResult(ws, f.id, activeSession.newResponse);
-      return;
-    }
-    // If a session/new is already in flight from another caller, await it
-    // and then fall through to the idempotent return. The first caller's
-    // success path will have populated `activeSession` by the time this
-    // Promise resolves; if it failed, we dispatch our own attempt.
-    if (sessionNewInFlight) {
-      try {
-        await sessionNewInFlight;
-      } catch {
-        // First caller's attempt failed — fall through and try again ourselves.
-      }
-      if (activeSession) {
-        (activeSession as Session).wsClients.add(ws);
-        wsResult(ws, f.id, (activeSession as Session).newResponse);
-        return;
-      }
-    }
-    const params =
-      (f.params && typeof f.params === "object"
-        ? f.params
-        : {}) as Record<string, unknown>;
-    if (!("cwd" in params)) params.cwd = projectRoot;
-    if (!("mcpServers" in params)) params.mcpServers = [];
-    const pending = a.sendRequest("session/new", params);
-    sessionNewInFlight = pending;
-    let result: unknown;
-    try {
-      result = await pending;
-    } catch (err) {
-      if (sessionNewInFlight === pending) sessionNewInFlight = null;
-      wsError(ws, f.id, ERR_SERVER, (err as Error).message);
-      return;
-    }
-    if (sessionNewInFlight === pending) sessionNewInFlight = null;
-    // Another concurrent caller may have won the race while we awaited.
-    // If they did, prefer their session and return idempotently.
-    if (activeSession) {
-      (activeSession as Session).wsClients.add(ws);
-      wsResult(ws, f.id, (activeSession as Session).newResponse);
-      return;
-    }
-    const sessionId =
-      (result as { sessionId?: string })?.sessionId ??
-      `ses_${crypto.randomUUID()}`;
-    activeSession = {
-      id: sessionId,
-      turnInFlight: false,
-      wsClients: new Set([ws]),
-      newResponse: result,
-      history: new SessionHistory(sessionId),
-      sawRealPlanThisTurn: false,
-    };
-    wsResult(ws, f.id, result);
+    await ensureSessionNew(ws, f.id, a, f.params);
     return;
   }
 
@@ -563,4 +565,84 @@ async function handleWsMessage(ws: WebSocket, text: string): Promise<void> {
   } catch (err) {
     wsError(ws, f.id, ERR_SERVER, (err as Error).message);
   }
+}
+
+// Idempotent `session/new` handler. Replaces the old
+// `sessionNewInFlight: Promise | null` guard: concurrent callers subscribe
+// to the session machine's transition out of `creatingSession` instead.
+//
+// Concurrency model. Two callers B and C can both be waiting on
+// `waitForSessionState` when caller A fails. Both wake up with the same
+// `noSession` snapshot in a single microtask flush. Without re-reading
+// the machine between them, both would fall through to dispatch, and
+// although the machine dedupes the second `SESSION_NEW_REQUESTED` event,
+// both callers still run `a.sendRequest("session/new", ...)` against the
+// agent — producing two sessions, one orphaned. The loop below re-reads
+// the snapshot on every iteration so the second caller sees the first
+// caller's `creatingSession` transition and waits instead of dispatching.
+async function ensureSessionNew(
+  ws: WebSocket,
+  id: number | string,
+  a: AcpStdio,
+  rawParams: unknown,
+): Promise<void> {
+  // Poll + wait loop. Terminates when we either observe `active` (reply
+  // from cached newResponse) or observe `noSession` and win the race to
+  // dispatch.
+  while (true) {
+    const snap = sessionActor.getSnapshot();
+    if (snap.matches("active")) {
+      wsResult(ws, id, snap.context.newResponse);
+      return;
+    }
+    if (snap.matches("creatingSession")) {
+      // Another caller is mid-dispatch. Wait for resolution, then loop.
+      await waitForSessionState((s) => !s.matches("creatingSession"));
+      continue;
+    }
+    // `noSession` — this caller dispatches. Break out and proceed.
+    break;
+  }
+
+  // Dispatch.
+  const params =
+    (rawParams && typeof rawParams === "object" ? rawParams : {}) as Record<
+      string,
+      unknown
+    >;
+  if (!("cwd" in params)) params.cwd = projectRoot;
+  if (!("mcpServers" in params)) params.mcpServers = [];
+
+  sessionActor.send({ type: "SESSION_NEW_REQUESTED" });
+  let result: unknown;
+  try {
+    result = await a.sendRequest("session/new", params);
+  } catch (err) {
+    sessionActor.send({
+      type: "SESSION_NEW_FAILED",
+      error: (err as Error).message,
+    });
+    wsError(ws, id, ERR_SERVER, (err as Error).message);
+    return;
+  }
+
+  // Defensive recheck: if another caller raced us into `active` between
+  // the `await` starting and here, respect the winner's newResponse. In
+  // practice the stdio layer serializes `session/new`, so this is only a
+  // safety net mirroring the pre-refactor `activeSession`-re-check.
+  const post = sessionActor.getSnapshot();
+  if (post.matches("active")) {
+    wsResult(ws, id, post.context.newResponse);
+    return;
+  }
+
+  const sessionId =
+    (result as { sessionId?: string })?.sessionId ??
+    `ses_${crypto.randomUUID()}`;
+  sessionActor.send({
+    type: "SESSION_NEW_SETTLED",
+    sessionId,
+    newResponse: result,
+  });
+  wsResult(ws, id, result);
 }

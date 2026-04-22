@@ -11,8 +11,19 @@
 // The duplication is deliberate — no-bundler constraint forbids sharing — but
 // if you add a new `sessionUpdate` kind here, update the browser too.
 //
+// Tool-call status transitions (pending/in_progress/completed/failed, with
+// terminals sticky) are delegated to the XState machine in
+// ./machines/tool-call-machine.ts. See `reduceToolCallUpdate` below.
+//
 // Plan row coverage: R5 (pending-permission replay), R9 (upsert-by-id),
 // R10 (hydration snapshot). Feeds R2 (revert) via removeFromPart().
+
+import { transition, initialTransition } from "xstate";
+import {
+  toolCallMachine,
+  isTerminalStatus,
+  type ToolCallStatus,
+} from "./machines/tool-call-machine.ts";
 
 export type PartKind = "agent_message" | "agent_thought" | "user_message";
 
@@ -22,7 +33,7 @@ export interface Part {
   text: string;
 }
 
-export type ToolStatus = "pending" | "in_progress" | "completed" | "failed";
+export type ToolStatus = ToolCallStatus;
 
 export interface ToolCall {
   toolCallId: string;
@@ -73,6 +84,40 @@ interface Frame {
   method?: string;
   id?: string | number;
   params?: unknown;
+}
+
+// Precomputed XState state objects for every reachable toolCallMachine
+// status. Built once at module load via the pure `transition()` /
+// `initialTransition()` helpers (no running actors, no fabricated
+// PersistedSnapshot internals). `advanceToolCallStatus` indexes into this
+// table to get a proper state for `current` and then calls `transition()`
+// once more with the next event.
+const [INITIAL_TOOL_STATE] = initialTransition(toolCallMachine);
+const TOOL_STATES: Record<ToolCallStatus, typeof INITIAL_TOOL_STATE> = {
+  pending: INITIAL_TOOL_STATE,
+  in_progress: transition(toolCallMachine, INITIAL_TOOL_STATE, {
+    type: "in_progress",
+  })[0],
+  completed: transition(toolCallMachine, INITIAL_TOOL_STATE, {
+    type: "completed",
+  })[0],
+  failed: transition(toolCallMachine, INITIAL_TOOL_STATE, {
+    type: "failed",
+  })[0],
+};
+
+// Advance a tool-call status through the XState tool-call machine via its
+// pure `transition()` helper. The machine's `type: "final"` terminal
+// states enforce the "terminals are sticky" rule — a late `completed`
+// after a `failed` stays at `failed`, and vice versa.
+function advanceToolCallStatus(
+  current: ToolCallStatus,
+  next: ToolCallStatus,
+): ToolCallStatus {
+  const [resolved] = transition(toolCallMachine, TOOL_STATES[current], {
+    type: next,
+  });
+  return resolved.value as ToolCallStatus;
 }
 
 // Each session gets its own SessionHistory. Counters and active-part
@@ -288,14 +333,19 @@ export class SessionHistory {
 
     // Terminal states are sticky: a late "completed" must not overwrite an
     // earlier "failed", and vice versa. Origin-doc Row 4: "terminal means
-    // terminal."
-    const terminalStates: ToolStatus[] = ["failed", "completed"];
+    // terminal." Enforcement moved to the tool-call state machine
+    // (./machines/tool-call-machine.ts): its `completed` and `failed` states
+    // are declared `type: "final"`, so XState drops further transitions.
+    const alreadyTerminal = isTerminalStatus(call.status);
     const nextStatus = update.status as ToolStatus | undefined;
-    const alreadyTerminal = terminalStates.includes(call.status);
 
-    if (nextStatus && !alreadyTerminal) {
-      call.status = nextStatus;
+    if (nextStatus) {
+      call.status = advanceToolCallStatus(call.status, nextStatus);
     }
+
+    // Payload fields follow the same "non-terminal only" rule. The machine
+    // governs the status transition; the payload belongs to the tool call,
+    // not to the machine.
     if ("rawOutput" in update && !alreadyTerminal) {
       call.rawOutput = update.rawOutput;
     }

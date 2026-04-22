@@ -1,0 +1,111 @@
+{
+  "reviewer": "maintainability",
+  "findings": [
+    {
+      "id": "maint-01-unused-turn-substates",
+      "title": "Turn machine defines accumulatingThought/accumulatingMessage sub-states that no code reads",
+      "severity": "medium",
+      "confidence": 0.9,
+      "category": "premature_abstraction",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "414-431, 902-906",
+      "description": "The turnMachine declares two sub-states under inFlight — accumulatingThought and accumulatingMessage — with transitions between them, and applyMessageChunk dispatches THOUGHT_CHUNK / MESSAGE_CHUNK events to drive those transitions. However, renderStatusPill (the only consumer the comment claims exists) never reads turnActor's sub-state — it computes its label from state.toolCalls, activePartByKind.agent_message, and agentMsg.text.length directly. No call to turnActor.getSnapshot().matches({ inFlight: 'accumulatingThought' }) or similar appears anywhere in the file. The two sub-states, their transitions, and the two event kinds (THOUGHT_CHUNK/MESSAGE_CHUNK) dispatched on every streaming delta are pure overhead.",
+      "recommendation": "Either (a) delete the sub-states and the THOUGHT_CHUNK/MESSAGE_CHUNK events (turnMachine collapses to idle/inFlight/cancelling, which is all anyone actually reads), or (b) wire renderStatusPill to consult turnActor.getSnapshot().matches(...) for its 'Thinking' vs 'Writing response' branch so the sub-states earn their keep. The current state is the worst of both worlds: machinery exists, gets dispatched on every chunk, but informs nothing.",
+      "evidence": "grep for 'accumulating' shows only the machine definition (lines 417-428) and the comment on line 903; no matches() read. renderStatusPill body at 535-573 derives its label purely from state.parts/state.toolCalls."
+    },
+    {
+      "id": "maint-02-dead-session-actor-export",
+      "title": "SessionActor type export is unused and uses non-idiomatic XState typing",
+      "severity": "low",
+      "confidence": 0.9,
+      "category": "dead_code",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/bridge/src/machines/session-machine.ts",
+      "lines": "185-186",
+      "description": "`export type SessionActor = ReturnType<typeof import('xstate').createActor<typeof sessionMachine>>` is not imported anywhere in the bridge (grep confirms). Aside from being dead, the construction is non-idiomatic XState v5 typing: a dynamic `typeof import('xstate').createActor` in type position is brittle because it depends on the package's export layout. XState v5 exposes `ActorRefFrom<typeof sessionMachine>` specifically for this purpose.",
+      "recommendation": "Delete the export, or if you want the alias available for future callers, switch to `import type { ActorRefFrom } from 'xstate'; export type SessionActor = ActorRefFrom<typeof sessionMachine>;`. The convenience comment claims callers may want to pattern-match on state — but no caller currently does, so deleting is the smaller move.",
+      "evidence": "Grep for 'SessionActor' across the bridge returns only the declaration site."
+    },
+    {
+      "id": "maint-03-vestigial-return-type",
+      "title": "ensureSessionNew returns Promise<boolean> but the caller ignores the value",
+      "severity": "low",
+      "confidence": 0.85,
+      "category": "dead_code",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/bridge/src/index.ts",
+      "lines": "537-540, 555-625",
+      "description": "ensureSessionNew is declared to return `Promise<boolean>` and every early return is `return true;`. The caller at line 537-540 is `if (await ensureSessionNew(...)) return; return;` — both branches return regardless of the boolean, so the return value is dead. The JSDoc still says 'Returns true when it has replied to the caller…' as if callers needed to branch on it.",
+      "recommendation": "Change the signature to `Promise<void>`, drop the boolean returns, and simplify the caller to `await ensureSessionNew(...); return;`. Removes one cognitive hop when reading the session/new branch.",
+      "evidence": "Lines 537-540 show the caller pattern; grep confirms ensureSessionNew is called from exactly that one site."
+    },
+    {
+      "id": "maint-04-persisted-snapshot-branches-identical",
+      "title": "advanceToolCallStatus has two persisted-snapshot branches that differ only by one field",
+      "severity": "low",
+      "confidence": 0.8,
+      "category": "unnecessary_indirection",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/bridge/src/history.ts",
+      "lines": "98-125",
+      "description": "The `persisted = isTerminalStatus(current) ? { status: 'done', ... } : { status: 'active', ... }` expression has two object literals whose six non-status fields (value, historyValue, context, children, output, error) are identical character-for-character. The only difference is the discriminant `status`. As written, the ternary forces the reader to scan both branches to confirm they're the same, which is exactly the maintenance hazard a next-developer will resent.",
+      "recommendation": "Collapse to a single literal with a conditional on status: `const persisted = { status: (isTerminalStatus(current) ? 'done' : 'active') as const, value: current, historyValue: {}, context: {}, children: {}, output: undefined, error: undefined };`. May require one `as` cast to keep the union type happy, but reduces the two 7-line literals to a single 8-line literal and makes it obvious the only difference is the discriminant. The browser mirror in index.html (lines 378-393) already uses this single-literal shape — consistency with the mirror is a secondary win."
+    },
+    {
+      "id": "maint-05-persisted-snapshot-reaches-into-xstate-internals",
+      "title": "Manually-constructed PersistedSnapshot reaches into XState v5 internals on both bridge and browser",
+      "severity": "medium",
+      "confidence": 0.75,
+      "category": "coupling",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/bridge/src/history.ts",
+      "lines": "98-120",
+      "description": "advanceToolCallStatus constructs a PersistedSnapshot with fields `status`, `value`, `historyValue`, `context`, `children`, `output`, `error` — those are XState v5's internal persistence shape. The identical construction appears in the browser mirror at acp-poc/web/index.html:378-393. If XState v5.x adds a required field to PersistedSnapshot (this has happened between XState minors before), both call sites break silently — `createActor(machine, { snapshot: bogus })` in v5 tends to fall back to the initial state rather than throwing, so the 'terminals are sticky' invariant would regress without a test failure (the existing tests in history.test.ts would still pass because they always start from a fresh machine and walk forward, never exercising the restore-from-a-sticky-terminal path through a pinned snapshot shape).",
+      "recommendation": "Prefer the XState-blessed path: `toolCallMachine.resolveState({ value: current, context: {} })` (or `createActor(toolCallMachine).start(); actor.send(...)` with a guard that treats current as already-terminal via `isTerminalStatus`). Alternatively, the whole XState indirection here is ~5x LOC vs. a 4-line pure function that encodes the sticky rule directly (`if (isTerminalStatus(current)) return current; return next;`). Given the machine literally declares four transitions that a pure function can mirror, and the machine's value is elsewhere (session-machine's parallel children genuinely earn it), consider whether toolCallMachine is earning its keep or is a sympathetic abstraction that should be dropped in favor of the pure function — with isTerminalStatus staying in one place. This is the single biggest simplification available.",
+      "evidence": "Both files construct the same PersistedSnapshot-shaped literal; neither imports a PersistedSnapshot type from xstate, suggesting the fields were reverse-engineered."
+    },
+    {
+      "id": "maint-06-state-scatter-activePartByKind",
+      "title": "activePartByKind and synPartCounter live in the Reducer section but are conceptually module state",
+      "severity": "low",
+      "confidence": 0.6,
+      "category": "naming",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "456-465, 827-828",
+      "description": "The section-divider comments organize the script as State → DOM refs → Rendering → Reducer. The `state` object declared at line 457 is the authoritative 'State' section. But `activePartByKind` (line 827) and `synPartCounter` (line 828) are mutable module-level state with the same lifetime as `state`, yet they sit 370 lines later inside the Reducer section. hydrateFromSnapshot at line 1101-1103 and the sendBtn handler at line 1469-1471 both reset them, so they're not private to the reducer. The scatter makes the 'single-source-of-truth' layout weaker than it could be.",
+      "recommendation": "Move `activePartByKind` and `synPartCounter` into the State block at ~line 457, either as fields on `state` or as adjacent module variables. Keeps all top-level mutable state in one place so a new reader can audit it in one glance."
+    },
+    {
+      "id": "maint-07-onStateChange-stringify-dedup",
+      "title": "onStateChange uses JSON.stringify for state-value dedup — acceptable but signals a missing helper",
+      "severity": "low",
+      "confidence": 0.55,
+      "category": "naming",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "445-454",
+      "description": "`onStateChange` is a reasonable local helper — it wraps `actor.subscribe` so render() only fires on value transitions, not on every event. The implementation uses JSON.stringify of `snap.value` as the dedup key, which works but is allocation-heavy and conflates structural vs. referential equality. XState v5 does not provide a built-in equivalent; the closest is selector-based subscription. At the current low transition rate (~few per second) the JSON.stringify cost is immaterial.",
+      "recommendation": "Acceptable as-is for the PoC. If this codebase grows into a hot path, the comparator worth considering is a shallow-equal on `snap.value` (which is a string for flat states or a single-key object for hierarchical states). Not worth changing now — flagging only because the comment asks whether XState has a built-in, and the answer is 'no, your helper is the right shape'.",
+      "evidence": "Helper definition at lines 445-454; usage at lines 1419, 1438."
+    }
+  ],
+  "residual_risks": [
+    {
+      "id": "risk-mirror-drift",
+      "description": "The bridge toolCallMachine (acp-poc/bridge/src/machines/tool-call-machine.ts:26-56) and its browser mirror (acp-poc/web/index.html:346-368) both carry a MIRROR comment, which is the right posture given the no-bundler constraint. The comments point at each other and the mirror invariant is enforceable by eye. Residual risk: nothing prevents a drift from compiling — no CI check, no shared test fixture. A shared JSON or TS file loaded by both sides (bridge reads from disk, browser fetches as a module) would eliminate the duplication, but the no-bundler constraint from plan 001 is load-bearing. Acceptable trade-off, and the MIRROR comments give the next developer a 10-second signal."
+    },
+    {
+      "id": "risk-persisted-snapshot-fragility",
+      "description": "If future XState v5 minors tighten PersistedSnapshot validation, the advanceToolCallStatus path on both sides will regress silently (actor restores to initial state; next send does the first-state transition; terminal-sticky rule would break). This is the most realistic way the refactor loses correctness over time. See finding maint-05."
+    }
+  ],
+  "testing_gaps": [
+    {
+      "id": "gap-sticky-terminal-via-advanceToolCallStatus",
+      "description": "history.test.ts (lines 136-167) tests sticky-terminal behavior by driving SessionHistory through the public append() API. That exercises the machine end-to-end but does not directly pin the contract of advanceToolCallStatus as a standalone function. If someone refactors advanceToolCallStatus to use a different XState entry point (e.g., machine.resolveState) and the PersistedSnapshot fields stop aligning, the sticky-terminal tests would still pass via the append() path as long as the status happens to land right. A direct unit test on advanceToolCallStatus(current, next) for every (current, next) pair in {pending, in_progress, completed, failed}² would lock the function's behavior in place."
+    },
+    {
+      "id": "gap-turn-substate-drift",
+      "description": "Because accumulatingThought/accumulatingMessage sub-states are unread (finding maint-01), no test asserts their behavior. If finding maint-01 is addressed by deleting them (option a), no new tests needed. If addressed by wiring them to renderStatusPill (option b), a test that drives turnActor through PROMPT_SUBMITTED → MESSAGE_CHUNK → THOUGHT_CHUNK and reads the status-pill label would be warranted."
+    },
+    {
+      "id": "gap-connection-machine-reconnect-path",
+      "description": "session-machine.test.ts covers the bridge session actor. No equivalent exists for the browser connectionMachine (acp-poc/web/index.html:258-339), which has non-trivial logic: retry budget decrement, the pre-hydration frame buffer drain on HYDRATION_DONE, the close-code guards (isCode1000 → closed, isCode1001 → exited, else → reconnectWaiting if budget > 0). These are exactly the kind of branchy transitions that merit the XState move, and they're exactly the code that regresses silently when someone edits one guard. A browser-side test harness (node:test + jsdom, or pulling the machine definition into a separate .js file importable by node) would cover this. Not blocking, but the asymmetry with the bridge-side test coverage is worth naming."
+    }
+  ]
+}

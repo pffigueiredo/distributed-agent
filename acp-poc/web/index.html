@@ -174,6 +174,13 @@
   .debug-entry.expanded { white-space: pre-wrap; word-break: break-all; }
   .debug-entry.expanded .preview { display: block; margin-top: 2px; color: #cfd3da; }
 </style>
+<script type="importmap">
+{
+  "imports": {
+    "xstate": "https://esm.sh/xstate@5.30.0"
+  }
+}
+</script>
 </head>
 <body>
 
@@ -221,8 +228,234 @@
   <button id="cancel" disabled>Cancel</button>
 </div>
 
-<script>
+<script type="module">
 "use strict";
+
+import { setup, createActor, assign, transition, initialTransition } from "xstate";
+
+// ---------- State machines ----------
+//
+// Connection lifecycle (connecting → hydrating → ready → ... → exited) and
+// turn lifecycle (idle → inFlight → ...) are modelled as XState v5 actors.
+// They replace the previous module-level booleans `hydrationComplete`,
+// `reconnectAttempted`, `state.agentExited`, `state.turnInFlight`, and the
+// `preHydrationFrames` array.
+//
+// Plan: docs/plans/2026-04-22-003-refactor-xstate-state-machines-plan.md
+// Bridge-side mirror of the session/tool-call machines lives under
+// acp-poc/bridge/src/machines/.
+
+// --- connection machine ---
+// States:
+//   connecting       → WS handshake in flight
+//   hydrating        → WS open; running initialize/session-new (initial) or
+//                      bridge/get_history (reconnect) before live frames apply
+//   ready            → fully hydrated; frames flow straight into the reducer
+//   reconnectWaiting → timed retry window after a non-1000/1001 close
+//   exited           → terminal: agent died, hydration failed, or retry
+//                      budget exhausted. Banner shows here.
+//   closed           → terminal: clean 1000 (tab closing); no banner.
+const connectionMachine = setup({
+  types: {
+    context: {},
+    events: {},
+  },
+  actions: {
+    pushBuffer: assign({
+      preHydrationFrames: ({ context, event }) => [
+        ...context.preHydrationFrames,
+        event.frame,
+      ],
+    }),
+    drainBuffer: ({ context }) => {
+      for (const frame of context.preHydrationFrames) applyFrame(frame);
+    },
+    clearBuffer: assign({
+      preHydrationFrames: [],
+    }),
+    resetBudget: assign({ retryBudget: 1 }),
+    decrementBudget: assign({
+      retryBudget: ({ context }) => context.retryBudget - 1,
+    }),
+  },
+  guards: {
+    isCode1000: ({ event }) => event.code === 1000,
+    isCode1001: ({ event }) => event.code === 1001,
+    hasRetryBudget: ({ context }) => context.retryBudget > 0,
+  },
+}).createMachine({
+  id: "connection",
+  context: {
+    retryBudget: 1,
+    preHydrationFrames: [],
+  },
+  initial: "connecting",
+  states: {
+    connecting: {
+      on: {
+        WS_OPEN: { target: "hydrating" },
+        WS_CLOSE: [
+          { target: "exited", guard: "isCode1001" },
+          { target: "reconnectWaiting", guard: "hasRetryBudget" },
+          { target: "exited" },
+        ],
+      },
+    },
+    hydrating: {
+      entry: "clearBuffer",
+      on: {
+        HYDRATION_DONE: {
+          target: "ready",
+          actions: ["drainBuffer", "clearBuffer"],
+        },
+        HYDRATION_FAILED: [
+          // Retry once via reconnectWaiting if budget remains — a
+          // transient bridge/get_history failure during reconnect
+          // shouldn't force a page reload.
+          { target: "reconnectWaiting", guard: "hasRetryBudget" },
+          { target: "exited" },
+        ],
+        BUFFER_FRAME: { actions: "pushBuffer" },
+        WS_CLOSE: [
+          { target: "exited", guard: "isCode1001" },
+          { target: "reconnectWaiting", guard: "hasRetryBudget" },
+          { target: "exited" },
+        ],
+      },
+    },
+    ready: {
+      // Budget is reset only after a minimum "stable" dwell in ready.
+      // Without this delay, a flapping server (ready → drop → reconnect →
+      // briefly ready → drop → ...) would reset the retry budget on every
+      // brief ready entry and loop forever. A 5s dwell means the budget
+      // only replenishes for genuinely-healthy connections.
+      after: {
+        5000: { actions: "resetBudget" },
+      },
+      on: {
+        WS_CLOSE: [
+          { target: "closed", guard: "isCode1000" },
+          { target: "exited", guard: "isCode1001" },
+          { target: "reconnectWaiting", guard: "hasRetryBudget" },
+          { target: "exited" },
+        ],
+      },
+    },
+    reconnectWaiting: {
+      entry: "decrementBudget",
+      after: {
+        500: { target: "connecting" },
+      },
+    },
+    exited: { type: "final" },
+    closed: { type: "final" },
+  },
+});
+
+// --- tool-call machine (MIRROR) ---
+// MIRROR: see acp-poc/bridge/src/machines/tool-call-machine.ts — keep in sync.
+// The no-bundler constraint from plan 001 forbids importing the bridge file
+// into the browser, so this definition is duplicated here. If you add a
+// status or a transition, update both sides.
+const toolCallMachine = setup({
+  types: { context: {}, events: {} },
+}).createMachine({
+  id: "toolCall",
+  initial: "pending",
+  states: {
+    pending: {
+      on: {
+        in_progress: { target: "in_progress" },
+        completed: { target: "completed" },
+        failed: { target: "failed" },
+      },
+    },
+    in_progress: {
+      on: {
+        completed: { target: "completed" },
+        failed: { target: "failed" },
+      },
+    },
+    completed: { type: "final" },
+    failed: { type: "final" },
+  },
+});
+
+function isTerminalToolStatus(s) {
+  return s === "completed" || s === "failed";
+}
+
+// Precomputed state objects for every reachable toolCallMachine status —
+// mirrors the bridge's TOOL_STATES table. Built once via the pure
+// transition()/initialTransition() helpers; `advanceToolCallStatus` indexes
+// in and calls transition() once more to resolve the next state.
+const [INITIAL_TOOL_STATE] = initialTransition(toolCallMachine);
+const TOOL_STATES = {
+  pending: INITIAL_TOOL_STATE,
+  in_progress: transition(toolCallMachine, INITIAL_TOOL_STATE, { type: "in_progress" })[0],
+  completed: transition(toolCallMachine, INITIAL_TOOL_STATE, { type: "completed" })[0],
+  failed: transition(toolCallMachine, INITIAL_TOOL_STATE, { type: "failed" })[0],
+};
+
+// Advance a tool-call status via XState's pure transition() helper. Mirror
+// of advanceToolCallStatus in acp-poc/bridge/src/history.ts. The machine's
+// `type: "final"` on completed/failed enforces the terminal sticky rule.
+function advanceToolCallStatus(current, next) {
+  const [resolved] = transition(toolCallMachine, TOOL_STATES[current], { type: next });
+  return resolved.value;
+}
+
+// --- turn machine ---
+// Replaces state.turnInFlight and (previously) state.streamingThoughtActive.
+// `streamingThoughtActive` was write-only dead code at plan 002's tip and
+// was removed outright; the turn machine tracks only whether a turn is in
+// flight (idle/inFlight) and whether the user has requested cancellation
+// (cancelling, which awaits the agent's reply before returning to idle).
+const turnMachine = setup({
+  types: { context: {}, events: {} },
+}).createMachine({
+  id: "turn",
+  initial: "idle",
+  // AGENT_DIED is valid from every state — connection loss ends any
+  // in-flight or cancelling turn atomically. Without this, a brief
+  // window exists between ws.close (code 1001) firing and the
+  // session/prompt promise rejecting in the finally where Cancel is
+  // disabled (agentExited=true) and Send is disabled (turnInFlight=true).
+  on: {
+    AGENT_DIED: { target: ".idle" },
+  },
+  states: {
+    idle: {
+      on: { PROMPT_SUBMITTED: { target: "inFlight" } },
+    },
+    inFlight: {
+      on: {
+        PROMPT_SETTLED: { target: "idle" },
+        CANCEL_REQUESTED: { target: "cancelling" },
+      },
+    },
+    cancelling: {
+      on: { PROMPT_SETTLED: { target: "idle" } },
+    },
+  },
+});
+
+const connectionActor = createActor(connectionMachine).start();
+const turnActor = createActor(turnMachine).start();
+
+// Subscribe-on-transition helper — only fire the callback when the
+// serialized state value changes. Default `subscribe` fires on every
+// event (including no-op context updates) which would re-render too often.
+function onStateChange(actor, fn) {
+  let prev = JSON.stringify(actor.getSnapshot().value);
+  return actor.subscribe((snap) => {
+    const next = JSON.stringify(snap.value);
+    if (next !== prev) {
+      prev = next;
+      fn(snap);
+    }
+  });
+}
 
 // ---------- State ----------
 const state = {
@@ -233,10 +466,32 @@ const state = {
   pendingPermissions: new Map(), // id → { id, params, domElement? }
   notes: new Map(),          // noteId → { id, text } — revert divergence lines
   order: [],                 // [{ kind: "part"|"tool"|"note", id }]
-  agentExited: false,
-  turnInFlight: false,
-  streamingThoughtActive: false,
 };
+
+// Convenience booleans derived from the two actors. Render/guard call sites
+// read these instead of touching the snapshots directly — keeps the diff
+// localized if the state graph grows.
+function agentExited() {
+  return connectionActor.getSnapshot().matches("exited");
+}
+function turnInFlight() {
+  const s = turnActor.getSnapshot();
+  return s.matches("inFlight") || s.matches("cancelling");
+}
+
+// Render coalesce: state-machine subscribers and ws.onmessage both call
+// for re-renders; without batching, a single streaming turn fires dozens
+// of synchronous render() calls per second. `scheduleRender()` collapses
+// them to one per animation frame via a trailing-edge rAF dedup.
+let renderScheduled = false;
+function scheduleRender() {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  requestAnimationFrame(() => {
+    renderScheduled = false;
+    render();
+  });
+}
 
 // ---------- DOM refs ----------
 const logEl = document.getElementById("log");
@@ -287,7 +542,7 @@ function render() {
 }
 
 function renderBanner() {
-  banner.classList.toggle("visible", state.agentExited);
+  banner.classList.toggle("visible", agentExited());
 }
 
 // Inline status pill — rendered as the trailing child of #log so it sits
@@ -304,7 +559,7 @@ function renderStatusPill() {
   const agentMsg = agentMsgId ? state.parts.get(agentMsgId) : null;
   const isWriting = !!agentMsg && agentMsg.text.length > 0;
 
-  const shouldShow = state.turnInFlight && !state.agentExited;
+  const shouldShow = turnInFlight() && !agentExited();
 
   if (!shouldShow) {
     if (statusPillEl && statusPillEl.isConnected) statusPillEl.remove();
@@ -336,8 +591,8 @@ function renderStatusPill() {
 }
 
 function renderControls() {
-  sendBtn.disabled = state.agentExited || state.turnInFlight;
-  cancelBtn.disabled = state.agentExited || !state.turnInFlight;
+  sendBtn.disabled = agentExited() || turnInFlight();
+  cancelBtn.disabled = agentExited() || !turnInFlight();
 }
 
 function renderParts() {
@@ -539,9 +794,16 @@ function applyFrame(frame) {
   if (frame.method && frame.id === undefined) {
     if (frame.method === "session/update") {
       applySessionUpdate(frame.params);
-    } else if (frame.method === "bridge/agent_died") {
-      state.agentExited = true;
+    } else if (frame.method === "bridge/turn_settled") {
+      // A turn settled on the bridge — drop our turn machine back to idle.
+      // Relevant for browsers that reconnected mid-turn: the session/prompt
+      // reply only goes to the initiating WS, so this broadcast is their
+      // only way to learn the turn is done. No-op if we're already idle.
+      turnActor.send({ type: "PROMPT_SETTLED" });
     }
+    // `bridge/agent_died` is informational: the WS close that follows
+    // carries code 1001, and the connection machine transitions to
+    // `exited` from there. No separate flag to toggle here.
     return;
   }
 }
@@ -655,14 +917,17 @@ function applyMessageChunk(kind, update) {
     state.order.push({ kind: "part", id: partId });
   }
   part.text += text;
-  if (state.turnInFlight && (partKind === "agent_message" || partKind === "agent_thought")) {
+  // Only animate through the typewriter while the turn is actively
+  // streaming. Once the user hits Cancel (turn machine → `cancelling`),
+  // show any in-flight chunks as plain text — holding them in the
+  // typewriter buffer after a cancel just looks broken.
+  const streaming = turnActor.getSnapshot().matches("inFlight");
+  if (streaming && (partKind === "agent_message" || partKind === "agent_thought")) {
     scheduleTypewriter();
   } else {
     part.displayText = part.text;
   }
   activePartByKind[partKind] = partId;
-  if (partKind === "agent_thought") state.streamingThoughtActive = true;
-  if (partKind === "agent_message") state.streamingThoughtActive = false;
 }
 
 function applyToolCall(update) {
@@ -670,7 +935,6 @@ function applyToolCall(update) {
   if (!id) return;
   // A fresh tool call ends the current thought run.
   activePartByKind.agent_thought = null;
-  state.streamingThoughtActive = false;
   const tc = {
     toolCallId: id,
     title: update.title ?? (update.rawInput && update.rawInput.tool) ?? null,
@@ -689,11 +953,15 @@ function applyToolCallUpdate(update) {
   if (!id) return;
   const tc = state.toolCalls.get(id);
   if (!tc) return;
-  // Terminal states are sticky — a late "completed" must not overwrite an
-  // earlier "failed". Mirrors the bridge reducer.
-  const alreadyTerminal = tc.status === "failed" || tc.status === "completed";
+  // Terminal states are sticky — enforced by the `type: "final"` declaration
+  // on the toolCallMachine's `completed` and `failed` states. Mirror of
+  // history.ts's reduceToolCallUpdate. Payload (`content`, `error`) follows
+  // the same terminal-gated rule; status goes through the machine.
+  const alreadyTerminal = isTerminalToolStatus(tc.status);
+  if (update.status) {
+    tc.status = advanceToolCallStatus(tc.status, update.status);
+  }
   if (alreadyTerminal) return;
-  if (update.status) tc.status = update.status;
   if (Array.isArray(update.content)) tc.content = update.content;
   if (tc.status === "failed") {
     const firstText = Array.isArray(update.content)
@@ -867,6 +1135,16 @@ function hydrateFromSnapshot(snap) {
   for (const pr of snap.pendingPermissions ?? []) {
     addPendingPermission(pr.id, pr.params);
   }
+
+  // Seed the turn machine from the bridge's view of the session. Without
+  // this, a mid-turn reconnect leaves `turnActor` at `idle` while the
+  // bridge is still processing the prompt — Send would re-enable and a
+  // click would get -32011 "turn in flight". Send only `PROMPT_SUBMITTED`
+  // if the bridge reports a turn in flight AND we aren't already tracking
+  // one (belt-and-suspenders for non-reconnect hydration).
+  if (snap.turnInFlight && turnActor.getSnapshot().matches("idle")) {
+    turnActor.send({ type: "PROMPT_SUBMITTED" });
+  }
 }
 
 // ---------- Debug drawer ----------
@@ -1022,7 +1300,7 @@ function resolvePendingRpc(frame) {
 }
 
 async function revertFromPart(partId, originalText) {
-  if (state.turnInFlight) {
+  if (turnInFlight()) {
     appendMeta("cannot revert while a turn is in flight", "err");
     return;
   }
@@ -1054,178 +1332,105 @@ function appendMeta(text, cls = "meta") {
   window.scrollTo(0, document.body.scrollHeight);
 }
 
-// Pre-hydration buffer. On a mid-turn reconnect the server can send
-// notifications on the new WS before the browser finishes hydrating from
-// `bridge/get_history` — applying them early would get clobbered when
-// hydration replaces state. Buffer everything non-reply until hydration
-// flips `hydrationComplete` to true, then drain.
-let hydrationComplete = false;
-const preHydrationFrames = [];
+// ---------- Connection orchestration ----------
+//
+// The connection machine (defined at the top of this module) owns the
+// lifecycle state graph (connecting → hydrating → ready → reconnectWaiting
+// → exited/closed) and the pre-hydration frame buffer. This block of code
+// drives the machine:
+//
+//   * `openWs()` constructs a fresh WebSocket and plumbs its browser events
+//     into machine events (WS_OPEN, WS_CLOSE(code), BUFFER_FRAME).
+//   * A state-change subscriber kicks off the hydrate routine whenever the
+//     machine lands in `hydrating` and logs transitions visible to users.
+//   * `render()` queries `agentExited()` / `turnInFlight()` which read from
+//     the actors — no separate UI-state flags to keep in sync.
 
-// Open a WebSocket and wire its handlers. Resolves on the first `open` event,
-// rejects if `onclose` fires before `onopen`. One-shot retry with a 500ms
-// delay is handled inside `init()` so its caller sees either a wired-up
-// socket or the exited banner.
 function openWs() {
-  return new Promise((resolve, reject) => {
-    const sock = new WebSocket(
-      (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/ws",
-    );
-    let settled = false;
-    sock.addEventListener("open", () => {
-      settled = true;
-      ws = sock;
-      resolve(sock);
-    });
-    sock.addEventListener("message", (ev) => {
-      let frame;
-      try {
-        frame = JSON.parse(ev.data);
-      } catch {
-        return;
-      }
-      // Reply to a browser-initiated request? Resolve its promise.
-      if (
-        frame.id !== undefined &&
-        (frame.result !== undefined || frame.error !== undefined) &&
-        !frame.method
-      ) {
-        if (resolvePendingRpc(frame)) return;
-        // Fall-through: unmatched reply (ignore).
-        return;
-      }
-      // Everything else is a notification or agent-initiated request.
-      logDebug("in", frame);
-      if (!hydrationComplete) {
-        preHydrationFrames.push(frame);
-        return;
-      }
+  const sock = new WebSocket(
+    (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/ws",
+  );
+  ws = sock;
+  sock.addEventListener("open", () => {
+    connectionActor.send({ type: "WS_OPEN" });
+  });
+  sock.addEventListener("message", (ev) => {
+    let frame;
+    try {
+      frame = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    // Reply to a browser-initiated request? Resolve its promise.
+    if (
+      frame.id !== undefined &&
+      (frame.result !== undefined || frame.error !== undefined) &&
+      !frame.method
+    ) {
+      if (resolvePendingRpc(frame)) return;
+      return;
+    }
+    // Everything else is a notification or agent-initiated request. While
+    // the machine is in `hydrating`, buffer it so hydration doesn't get
+    // clobbered by a late-arriving live frame; once `ready`, apply
+    // immediately.
+    logDebug("in", frame);
+    const snap = connectionActor.getSnapshot();
+    if (snap.matches("hydrating")) {
+      connectionActor.send({ type: "BUFFER_FRAME", frame });
+      return;
+    }
+    if (snap.matches("ready")) {
       applyFrame(frame);
-      render();
-    });
-    sock.addEventListener("close", (ev) => {
-      if (!settled) {
-        settled = true;
-        reject(new Error(`ws closed before open (code=${ev.code})`));
-        return;
-      }
-      handleWsClose(ev);
-    });
-    sock.addEventListener("error", () => {
-      // 'error' always precedes 'close'; let 'close' carry the reporting.
-    });
+      scheduleRender();
+    }
+    // Drop frames while in `connecting` / `reconnectWaiting` / terminals.
+  });
+  sock.addEventListener("close", (ev) => {
+    // Fail any in-flight RPCs so their callers unblock.
+    for (const [, entry] of pendingRpcs) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`ws closed (code=${ev.code})`));
+    }
+    pendingRpcs.clear();
+    connectionActor.send({ type: "WS_CLOSE", code: ev.code });
+  });
+  sock.addEventListener("error", () => {
+    // 'error' always precedes 'close'; let 'close' carry the reporting.
   });
 }
 
-// Close-code policy:
-//   1000 (normal) → browser tab is closing, do nothing.
-//   1001 (going away) → bridge signalled agent death; show banner, no retry.
-//   anything else → one-shot reconnect after 500ms; if that fails, banner.
-let reconnectAttempted = false;
-function handleWsClose(ev) {
-  // Fail any in-flight RPCs so their callers unblock.
-  for (const [id, entry] of pendingRpcs) {
-    clearTimeout(entry.timer);
-    entry.reject(new Error(`ws closed (code=${ev.code})`));
-  }
-  pendingRpcs.clear();
-
-  if (ev.code === 1000) return;
-  if (ev.code === 1001) {
-    state.agentExited = true;
-    render();
-    return;
-  }
-  if (reconnectAttempted) {
-    state.agentExited = true;
-    render();
-    return;
-  }
-  reconnectAttempted = true;
-  hydrationComplete = false;
-  preHydrationFrames.length = 0;
-  appendMeta("[WS dropped — attempting one reconnect in 500ms…]");
-  setTimeout(() => {
-    openWs()
-      .then(async () => {
-        // On a successful reconnect, re-hydrate so the UI reflects any
-        // frames we missed while disconnected. The bridge holds the truth.
-        try {
-          if (state.sessionId) {
-            const snap = await rpc({
-              jsonrpc: "2.0",
-              id: nextRpcId(),
-              method: "bridge/get_history",
-              params: { sessionId: state.sessionId },
-            });
-            if (snap) hydrateFromSnapshot(snap);
-            hydrationComplete = true;
-            for (const frame of preHydrationFrames) applyFrame(frame);
-            preHydrationFrames.length = 0;
-            render();
-            // Reset the retry budget so a later drop gets its own
-            // one-shot attempt. Without this, any WS recovery would
-            // exhaust the single-attempt budget forever.
-            reconnectAttempted = false;
-            appendMeta("[reconnected]");
-          }
-        } catch (err) {
-          appendMeta(`reconnect hydration failed: ${err.message}`, "err");
-          state.agentExited = true;
-          render();
-        }
-      })
-      .catch((err) => {
-        appendMeta(`reconnect failed: ${err.message}`, "err");
-        state.agentExited = true;
-        render();
+// Drive hydration (initial or reconnect) whenever the machine enters
+// `hydrating`. On a fresh page load this is the full initialize + session/new
+// + bridge/get_history sequence. On a reconnect (state.sessionId already
+// populated) it's just bridge/get_history.
+async function doHydrate() {
+  try {
+    if (!state.sessionId) {
+      // Initial bring-up.
+      appendMeta("initialize…");
+      await rpc({
+        jsonrpc: "2.0",
+        id: nextRpcId(),
+        method: "initialize",
+        params: {
+          protocolVersion: 1,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+          },
+        },
       });
-  }, 500);
-}
-
-async function init() {
-  appendMeta("connecting…");
-  try {
-    await openWs();
-  } catch (err) {
-    appendMeta(`ws open failed: ${err.message}`, "err");
-    state.agentExited = true;
-    render();
-    return;
-  }
-
-  appendMeta("initialize…");
-  await rpc({
-    jsonrpc: "2.0",
-    id: nextRpcId(),
-    method: "initialize",
-    params: {
-      protocolVersion: 1,
-      // Explicit refusal of fs/terminal surfaces — R13. The bridge also
-      // enforces this, but advertising on initialize is the contractual
-      // signal per ACP v1.
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-      },
-    },
-  });
-  appendMeta("session/new…");
-  const sess = await rpc({
-    jsonrpc: "2.0",
-    id: nextRpcId(),
-    method: "session/new",
-    params: {},
-  });
-  state.sessionId = sess.sessionId;
-  appendMeta(`sessionId=${state.sessionId}`);
-
-  // Hydrate from snapshot. Over WS the snapshot arrives as a result frame
-  // on the same socket that streams subsequent notifications; by the time
-  // this resolves, any interleaved notifications are already queued in the
-  // browser's ws message event loop and will flow into the reducer after
-  // we return.
-  try {
+      appendMeta("session/new…");
+      const sess = await rpc({
+        jsonrpc: "2.0",
+        id: nextRpcId(),
+        method: "session/new",
+        params: {},
+      });
+      state.sessionId = sess.sessionId;
+      appendMeta(`sessionId=${state.sessionId}`);
+    }
     const snap = await rpc({
       jsonrpc: "2.0",
       id: nextRpcId(),
@@ -1233,24 +1438,54 @@ async function init() {
       params: { sessionId: state.sessionId },
     });
     if (snap) hydrateFromSnapshot(snap);
+    connectionActor.send({ type: "HYDRATION_DONE" });
   } catch (err) {
     appendMeta(`hydration failed: ${err.message}`, "err");
+    connectionActor.send({ type: "HYDRATION_FAILED" });
   }
-
-  // Drain any notifications that arrived before hydration completed.
-  hydrationComplete = true;
-  for (const frame of preHydrationFrames) {
-    applyFrame(frame);
-  }
-  preHydrationFrames.length = 0;
-
-  render();
 }
+
+// Drive side effects off state transitions: open a new WS on `connecting`
+// (which fires for both initial and reconnect entries), launch hydration
+// on `hydrating`, log user-visible transitions, and re-render so banner
+// and button enablement stay in sync with actor state.
+let wasReady = false;
+onStateChange(connectionActor, (snap) => {
+  if (snap.matches("connecting")) {
+    appendMeta("connecting…");
+    openWs();
+  } else if (snap.matches("hydrating")) {
+    void doHydrate();
+  } else if (snap.matches("reconnectWaiting")) {
+    appendMeta("[WS dropped — attempting one reconnect in 500ms…]");
+  } else if (snap.matches("ready")) {
+    if (wasReady) appendMeta("[reconnected]");
+    wasReady = true;
+  } else if (snap.matches("exited")) {
+    appendMeta("[session ended]", "err");
+    // Release the turn machine so the UI doesn't briefly freeze with
+    // Send and Cancel both disabled while the session/prompt promise
+    // is still unresolved.
+    turnActor.send({ type: "AGENT_DIED" });
+  }
+  scheduleRender();
+});
+
+// Also re-render on every turn transition so Send/Cancel enablement and
+// the status pill stay live.
+onStateChange(turnActor, () => {
+  scheduleRender();
+});
+
+// Bootstrap: the machine starts in `connecting` but `onStateChange` fires
+// only on transitions, so the very first socket open is kicked off here.
+appendMeta("connecting…");
+openWs();
 
 // ---------- Event wiring ----------
 sendBtn.addEventListener("click", async () => {
   const text = promptEl.value.trim();
-  if (!text || !state.sessionId || state.agentExited) return;
+  if (!text || !state.sessionId || agentExited()) return;
   // Add the user message to state optimistically so it gets a stable part
   // id the user can click "Edit" on. Counter-sync with the bridge: the
   // bridge mints `syn_user_message_N` on the server-echoed user_message_chunk
@@ -1273,8 +1508,7 @@ sendBtn.addEventListener("click", async () => {
   activePartByKind.agent_thought = null;
   activePartByKind.user_message = null;
 
-  state.turnInFlight = true;
-  render();
+  turnActor.send({ type: "PROMPT_SUBMITTED" });
   try {
     const res = await rpc({
       jsonrpc: "2.0",
@@ -1289,8 +1523,7 @@ sendBtn.addEventListener("click", async () => {
   } catch (err) {
     appendMeta(`prompt failed: ${err.message}`, "err");
   } finally {
-    state.turnInFlight = false;
-    state.streamingThoughtActive = false;
+    turnActor.send({ type: "PROMPT_SETTLED" });
     // Reset active-part tracking so the next turn opens fresh nodes.
     // All three kinds are cleared even though user_message isn't driven by
     // the reducer path — defense-in-depth if that ever changes.
@@ -1300,13 +1533,13 @@ sendBtn.addEventListener("click", async () => {
     // Reveal any text still queued in the typewriter buffer — the turn is
     // over, holding text back would just look broken.
     flushTypewriter();
-    render();
   }
 });
 
 cancelBtn.addEventListener("click", async () => {
   if (!state.sessionId) return;
   appendMeta(`session/cancel @ ${Date.now()}`);
+  turnActor.send({ type: "CANCEL_REQUESTED" });
   try {
     await rpc({
       jsonrpc: "2.0",
@@ -1325,7 +1558,10 @@ promptEl.addEventListener("keydown", (e) => {
   }
 });
 
-init().catch((err) => appendMeta(`init failed: ${err.message}`, "err"));
+// Initial connect kicked off earlier via `openWs()`. The machine's
+// `connecting → hydrating → ready` transitions drive `doHydrate` which
+// runs initialize/session-new/bridge/get_history once, then live frames
+// apply directly from the `ws.message` handler.
 </script>
 </body>
 </html>

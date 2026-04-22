@@ -1,0 +1,107 @@
+{
+  "reviewer": "julik-frontend-races",
+  "findings": [
+    {
+      "id": "double-render-per-message-chunk",
+      "title": "Every message chunk now causes two renders (frame handler + turnActor transition subscriber)",
+      "severity": "medium",
+      "confidence": 0.85,
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "1349-1352, 896-906, 1438-1440",
+      "description": "While ready, every incoming session/update frame flows through the ws.onmessage handler which calls applyFrame(frame) then render(). applyFrame -> applySessionUpdate -> applyMessageChunk also calls turnActor.send({type: 'THOUGHT_CHUNK'}) or turnActor.send({type: 'MESSAGE_CHUNK'}). Those dispatches synchronously transition the turn sub-state between default / accumulatingThought / accumulatingMessage whenever the chunk kind differs from the current sub-state, which fires onStateChange(turnActor, ...) -> render(). So a single inbound chunk that flips thought<->message triggers two full renders back-to-back: one from the frame handler and a second from the turnActor subscriber. Steady-state streams of same-kind chunks still render once (sub-state stays put, onStateChange is value-change-gated), but any run that alternates thought/message or the first chunk of each kind double-renders. Additionally, drainTypewriter() also calls render() each rAF tick on top of this. renderParts is a full reconcile over state.order, so this is not free on long sessions.",
+      "fix_sketch": "Either (a) drop the render() call from the ws.onmessage ready branch and rely on the turnActor subscription (but then non-chunk frames like tool-call updates won't render) or (b) funnel every render through a single rAF-coalesced scheduleRender() helper — a dozen lines, no dependency needed. The old init() path had an implicit coalesce by rendering only after drain + explicitly once per turn state flip; the XState port traded that coalesce for two independent subscribers each calling render()."
+    },
+    {
+      "id": "render-coalesce-lost-on-hot-path",
+      "title": "No rAF coalescing around render() — rapid WS frame bursts cause a render storm",
+      "severity": "medium",
+      "confidence": 0.80,
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "1349-1352, 1433, 1439, 856",
+      "description": "render() is called eagerly from five distinct sites: the ws.onmessage ready branch (per frame), onStateChange(connectionActor) (per transition), onStateChange(turnActor) (per transition), drainTypewriter (per rAF tick), and the sendBtn/cancel flows (implicitly via the above). renderParts walks state.order and rebuilds DOM refs; renderStatusPill appends to logEl; renderBanner toggles classes. For a rapid WS_OPEN -> BUFFER_FRAME xN -> HYDRATION_DONE sequence, the BUFFER_FRAME phase is safe (no render, frames just accumulate in context) and the single HYDRATION_DONE transition drains + renders once. Good. But during steady-state streaming, opencode emits ~500-char chunks every few ms — that is many renders per second interleaved with a 60fps typewriter rAF. There is no batching layer. Previously a single init() tail-call render() and per-turn flag flip kept this implicit; now every boundary renders.",
+      "fix_sketch": "Wrap render() in a trailing-edge rAF debounce: let pending = false; function scheduleRender() { if (pending) return; pending = true; requestAnimationFrame(() => { pending = false; render(); }); } — then replace every call site. About 8 lines. Resist the urge to pull in a scheduler library; the job here is 'at most one render per frame' and that's it."
+    },
+    {
+      "id": "typewriter-leaks-text-while-cancelling",
+      "title": "Typewriter keeps accumulating chunks during cancelling state because turnInFlight() still returns true",
+      "severity": "medium",
+      "confidence": 0.75,
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "290-293, 896-900, 1497, 1501-1514",
+      "description": "turnInFlight() returns true for both inFlight and cancelling. Cancel click only dispatches CANCEL_REQUESTED to turnActor and fires session/cancel RPC — it does NOT reject or abort the outer session/prompt RPC awaiting in the sendBtn handler. Until session/prompt finally resolves (which could be many seconds if the agent ignores cancel and keeps streaming, or up to PROMPT_TIMEOUT_MS=10 min in a pathological case), turnActor stays in cancelling. Every session/update chunk that arrives in that window hits the 'turnInFlight() && (agent_message|agent_thought)' branch in applyMessageChunk and schedules typewriter reveal — so the UI keeps typing out text after the user hit Cancel. flushTypewriter only runs in the sendBtn finally once PROMPT_SETTLED fires. Previously, the finally set state.turnInFlight = false and rendered before flush, so subsequent chunks short-circuited to displayText=text immediately; the new wiring keeps the gate open for the full cancelling window.",
+      "fix_sketch": "Either narrow the gate — turnInFlight_active() that returns true only for matches('inFlight') — and let the cancelling path push chunks straight to displayText; or on CANCEL_REQUESTED entry, flushTypewriter() once and then key scheduleTypewriter gating off matches('inFlight') only. The machine already knows the distinction; the helper erased it."
+    },
+    {
+      "id": "ws-close-pending-rpc-rejection-order",
+      "title": "WS_CLOSE is dispatched before pending-RPC .catch microtasks run, producing a transient render with agentExited && turnInFlight",
+      "severity": "low",
+      "confidence": 0.70,
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "1355-1363, 1487-1498",
+      "description": "In the close handler, pendingRpcs are rejected synchronously then connectionActor.send({type:'WS_CLOSE', code: ev.code}) is dispatched. XState v5 processes the transition synchronously inside .send(), so the connectionActor onStateChange fires synchronously -> render() runs with agentExited()=true. At that instant, turnActor is still inFlight (PROMPT_SETTLED hasn't fired — the sendBtn finally only runs on the next microtask when the rejected promise settles). renderStatusPill computes shouldShow = turnInFlight() && !agentExited() = false, so the pill is yanked — good. But renderControls sets both buttons disabled while the status pill is gone and the banner is up. One microtask later the prompt .catch/finally runs, sends PROMPT_SETTLED, and re-renders (now turnActor idle). Net effect: a single render with banner+no-pill+both-buttons-disabled, then a second identical-looking render. Not a visible flash in practice, but it is two renders instead of one, and the ordering invariant ('banner implies turn idle') is briefly violated — any future code that reads both snapshots in the same render should not rely on 'exited => idle'.",
+      "fix_sketch": "Either reject pendingRpcs AFTER dispatching WS_CLOSE (and handle the unhandled-rejection complaint) OR fold the rejections into an 'exited' entry action on the machine, which makes the ordering explicit. Not urgent; documented here mostly so the invariant doesn't bite later."
+    },
+    {
+      "id": "hydration-reconnect-turn-state-lost",
+      "title": "Mid-turn reconnect rehydrates parts but turnActor starts idle, so Send is re-enabled while a turn is still in flight on the bridge",
+      "severity": "high",
+      "confidence": 0.85,
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "214-251, 1369-1412, 896-900",
+      "description": "turnMachine always boots to 'idle' and has no hydration path. On a non-1000/1001 WS close that triggers reconnectWaiting -> connecting -> hydrating mid-turn, bridge/get_history restores state.parts/toolCalls but nothing restores turnActor to inFlight. Consequences: (1) renderControls enables Send and disables Cancel even though the bridge still considers the turn open — if the user clicks Send, session/prompt will be rejected with -32011 'turn already in flight'; (2) status pill disappears, so the user thinks their previous turn ended; (3) applyMessageChunk's turnInFlight() check returns false, so late-arriving chunks skip the typewriter and snap straight to displayText — visually the text jumps rather than streams; (4) any subsequent THOUGHT_CHUNK/MESSAGE_CHUNK sends to the idle turnActor are silently ignored because idle has no handlers for them, so even if you later wanted to recover, the machine can't catch up from chunks alone.",
+      "fix_sketch": "Either (a) have bridge/get_history return a turn-state hint (isTurnInFlight boolean) that the hydrate routine uses to dispatch PROMPT_SUBMITTED before draining buffered frames, or (b) add a RESUME event to turnMachine.idle that transitions to inFlight and is dispatched based on the snapshot. Also add a PROMPT_SUBMITTED handler to the idle state that treats the first post-hydrate chunk as implicit resume. Bridge already knows this — the browser just needs to ask."
+    },
+    {
+      "id": "sendBtn-missing-turnInFlight-guard",
+      "title": "sendBtn click handler guards on agentExited but not turnInFlight — relies entirely on the disabled attribute",
+      "severity": "low",
+      "confidence": 0.75,
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "1448-1473, 1516-1521",
+      "description": "Early return is `if (!text || !state.sessionId || agentExited()) return;` — missing turnInFlight(). In practice, browsers suppress click events on disabled buttons (including programmatic .click()), so the Enter keydown path that calls sendBtn.click() should also be suppressed. But: (1) there's a small window on bootstrap where the button is NOT yet disabled but a turn could be in flight if state hydrates in-flight (see hydration-reconnect-turn-state-lost above), and (2) if the disabled sync ever drifts — e.g., a bug in renderControls, or a future change that moves disable logic elsewhere — the only line of defense is this guard. Defensive programming says guard on the same predicate the UI uses.",
+      "fix_sketch": "Add || turnInFlight() to the guard. One token, zero risk."
+    },
+    {
+      "id": "bootstrap-openws-no-error-handling",
+      "title": "Bootstrap openWs() no longer returns a promise — synchronous throw on ws construction would escape",
+      "severity": "low",
+      "confidence": 0.65,
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "1315-1367, 1444-1445",
+      "description": "The old init() wrapped `await openWs()` in try/catch and flipped state.agentExited on failure. The refactored openWs() is void-returning and relies on the close handler to transition the machine to exited. If `new WebSocket(...)` throws synchronously (e.g., bad URL, CSP violation, DOMException) it escapes module evaluation. Also: if the WS errors before open, 'error' fires then 'close' fires with code 1006 (typical), which routes to reconnectWaiting (hasRetryBudget guard is true since retryBudget starts at 1). That's probably intended, but note the old code's first-open-failure path went straight to exited via the `settled = false; reject(...)` branch, whereas the new code always retries once. Slightly different semantics; may be fine.",
+      "fix_sketch": "Wrap the new WebSocket(...) call in try/catch inside openWs() and dispatch WS_CLOSE with a synthetic code on catch. If the retry-on-first-open behavior is deliberate, add a comment — it changed from the pre-refactor."
+    },
+    {
+      "id": "drainBuffer-entry-action-rendering",
+      "title": "drainBuffer runs applyFrame inside the hydrating->ready transition entry; late frame handlers that call render() would recurse",
+      "severity": "low",
+      "confidence": 0.60,
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "270-275, 117-125",
+      "description": "drainBuffer is an entry/transition action that calls applyFrame for each buffered frame synchronously. applyFrame -> applyMessageChunk -> turnActor.send(THOUGHT_CHUNK|MESSAGE_CHUNK). Those dispatches are currently no-ops because turnActor is idle (see hydration-reconnect-turn-state-lost). But IF that bug is fixed by adding a PROMPT_SUBMITTED handler on idle or a RESUME event, the turn transitions fire onStateChange(turnActor) -> render() — mid-way through the connectionActor transition's entry action. render() in the middle of draining is fine (state.parts is mutated incrementally), but reading connectionActor.getSnapshot() from render() during the entry action returns the IN-PROGRESS snapshot — XState v5 emits to subscribers after the transition completes, but getSnapshot() reads the running state. Verify this doesn't cause a stale read of 'hydrating' after transition logically moved to 'ready'. Low risk today, higher risk once hydration resume lands.",
+      "fix_sketch": "Move buffer draining OUT of the transition action — subscribe to the 'ready' state and drain in a `once`-style callback. Keeps entry actions pure state mutation and keeps DOM / cross-actor effects in the subscribe layer, which is what the connectionActor subscriber already does for everything else."
+    },
+    {
+      "id": "permission-prompts-reattach-every-render",
+      "title": "renderStatusPill and pendingPermissions reattachment run on every render; appendChild of existing child is a no-op but does a reflow check",
+      "severity": "low",
+      "confidence": 0.60,
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/web/index.html",
+      "lines": "510-517, 570-572",
+      "description": "Every render walks state.pendingPermissions and re-appends any detached DOM node, then renderStatusPill conditionally re-appends the pill if !isConnected || logEl.lastChild !== statusPillEl. Given the double/triple render frequency from finding #1 and #2, this runs a lot. Each appendChild of an already-correctly-placed child is a no-op but the `logEl.lastChild !== statusPillEl` check runs. Not a correctness bug, but another reason the coalesced-render fix pays for itself.",
+      "fix_sketch": "Coalesce renders (finding #2) and this becomes a non-issue. No dedicated fix needed."
+    }
+  ],
+  "residual_risks": [
+    "No visibility on what the bridge actually returns from bridge/get_history on a mid-turn reconnect — if it includes a turn-in-flight hint, the hydration-reconnect-turn-state-lost finding becomes trivial to address; if not, the bridge needs a small extension.",
+    "The turn machine has no timeout/watchdog. If session/prompt hangs past PROMPT_TIMEOUT_MS=10min, the RPC rejects and the finally fires PROMPT_SETTLED. But during those 10 min, cancelling can persist with typewriter still running (see typewriter-leaks-text-while-cancelling). Consider an after: { X: 'idle' } on cancelling as a safety net.",
+    "The tool-call machine is inline but no snapshot of a tool-call's state is ever rendered from its value — status is kept on tc.status as a plain string, and advanceToolCallStatus spins up a one-shot actor just to compute the next value. If a future refactor stores the actor itself per tool call, lifecycle (actor.stop() on revert) will matter. Not a race today because actors are stopped inside advanceToolCallStatus."
+  ],
+  "testing_gaps": [
+    "No test exercising rapid WS_OPEN -> BUFFER_FRAME xN -> HYDRATION_DONE to count render() invocations. A counter-wrapper around render plus a scripted frame replay would catch regressions in the coalescing behavior.",
+    "No test for mid-turn reconnect: close WS with code 1006 while a session/prompt is awaiting, verify post-hydration turnActor state and Send/Cancel button enablement.",
+    "No test for Cancel mid-typewriter: dispatch CANCEL_REQUESTED, then push more chunks via applyFrame, verify whether they appear via typewriter or instantly. Pin the intended behavior.",
+    "No assertion that THOUGHT_CHUNK/MESSAGE_CHUNK events to idle turnActor are silently dropped — relevant for the hydration-reconnect path.",
+    "No integration test around the render-ordering invariant 'agentExited implies status pill hidden in the same render'. A snapshot of DOM at each render after a 1001 close would pin this."
+  ]
+}

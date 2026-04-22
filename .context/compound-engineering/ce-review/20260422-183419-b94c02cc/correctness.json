@@ -1,0 +1,65 @@
+{
+  "reviewer": "correctness",
+  "findings": [
+    {
+      "severity": "low",
+      "confidence": 0.72,
+      "title": "onDeath fan-out still iterates wsClients while a session/new request may simultaneously be in flight; duplicate agent session/new not prevented",
+      "file": "acp-poc/bridge/src/index.ts",
+      "lines": "183-204, 555-625",
+      "description": "If the agent dies while state is `creatingSession` (one caller A has a pending `a.sendRequest('session/new', ...)`), onDeath sees `!matches('active')` and correctly skips the fan-out/AGENT_DIED branch. acp-stdio's `die()` rejects A's pending request first (synchronously during die()), so A's catch block fires SESSION_NEW_FAILED -> state returns to noSession. Fine so far. But a concurrent caller B that was suspended in `waitForSessionState` will then wake up, see `noSession`, fall through to step 3, and issue its OWN `a.sendRequest` using the captured (dead) `a` reference. That call returns a rejected promise because `dead===true`, so B also sends SESSION_NEW_FAILED. Net result: both A and B emit error replies and state returns to `noSession`. A new AcpStdio is spawned on the NEXT incoming ws message (acpEnsure sees `acp===null`). No data corruption, but the refactor preserved rather than fixed the pre-existing 'two concurrent ensureSessionNew callers can both dispatch session/new to the live agent' race (see scenario in the next finding). Behavior parity with the original `sessionNewInFlight` guard, so NOT a regression."
+    },
+    {
+      "severity": "low",
+      "confidence": 0.75,
+      "title": "ensureSessionNew can still issue a duplicate session/new to the agent under three-caller interleaving",
+      "file": "acp-poc/bridge/src/index.ts",
+      "lines": "555-625",
+      "description": "Trace: caller A dispatches, state -> creatingSession, request fails, A's catch fires SESSION_NEW_FAILED -> noSession. Concurrent caller B was awaiting waitForSessionState; its subscriber resolves with the `noSession` snapshot. Before B's microtask resumes, caller C enters ensureSessionNew, sees `noSession`, dispatches its own SESSION_NEW_REQUESTED -> creatingSession. B's microtask resumes, sees snapshot was noSession (B's captured snapshot from resolve()), falls through to step 3, sends SESSION_NEW_REQUESTED (silently dropped by the machine because current state is already creatingSession), then awaits `a.sendRequest('session/new', params)` -- duplicating C's in-flight request against the live agent. Loser's SESSION_NEW_SETTLED is dropped by the machine (no handler in `active`), and the loser's post-await re-check `if (snap.matches('active'))` returns the winner's newResponse to the client, so the client sees consistent data. But the agent did create two sessions; one is orphaned on the agent side. Pre-existing behavior (same bug with `sessionNewInFlight`); not introduced by the refactor. Suggest either (a) re-test `matches('creatingSession')` after the await-resolved snap and loop back into waitForSessionState, or (b) recheck in step 3 before sending SESSION_NEW_REQUESTED and skip dispatch if already creatingSession."
+    },
+    {
+      "severity": "low",
+      "confidence": 0.65,
+      "title": "applyToolCallUpdate error-capture condition changed from `update.status === 'failed'` to `tc.status === 'failed'` (post-advance) — semantically equivalent for valid transitions but masks typos",
+      "file": "acp-poc/web/index.html",
+      "lines": "927-948",
+      "description": "Old (pre-refactor) web reducer gated error capture on the wire value `update.status === 'failed'`. New code gates on `tc.status === 'failed'` after running the advance through the toolCallMachine. For valid transitions the values agree. But if the wire carries an unknown status (e.g. 'cancelled'), the machine drops the event and tc.status stays at its prior value; meanwhile an `error` text block in content is NOT captured as error -- which is correct given the history.test.ts case on line 169 that explicitly asserts unknown status is dropped. The divergence only matters if a future contributor adds a 'failed-but-with-unusual-status' carrier. Flag as noise-level because the behavior is internally consistent and the bridge uses the same post-advance check. No test covers this edge on the web side (mirror of bridge tests missing)."
+    },
+    {
+      "severity": "info",
+      "confidence": 0.82,
+      "title": "Bootstrap path does not double-open the WebSocket",
+      "file": "acp-poc/web/index.html",
+      "lines": "1418-1445",
+      "description": "Investigated the concern. `onStateChange` compares JSON.stringify(snap.value) and only fires on change. On bootstrap: actor starts in `connecting`; subscribe captures prev='\"connecting\"'; explicit `openWs()` runs once; on the WS_OPEN event the machine transitions to `hydrating` (prev != next) -> subscriber fires -> `matches('connecting')` is false, no second openWs. On reconnect: `ready -> reconnectWaiting -> connecting -> hydrating`; the connecting-entry fires openWs exactly once (no self-loop declared on `connecting`, so no spurious re-entry). No duplicate-open hazard."
+    },
+    {
+      "severity": "info",
+      "confidence": 0.85,
+      "title": "advanceToolCallStatus one-shot actor does not leak",
+      "file": "acp-poc/bridge/src/history.ts",
+      "lines": "94-125",
+      "description": "The machine has no `after`, no `invoke`, no child actors, no side-effect actions. createActor(...).start() -> send() -> getSnapshot() -> stop() all run synchronously with no pending timers/microtasks. stop() disposes. Every call produces a fresh isolated actor; no shared state. No leak or pending-event loss. Same applies to the browser mirror at web/index.html:378-393."
+    },
+    {
+      "severity": "info",
+      "confidence": 0.80,
+      "title": "bridge/agent_died -> WS close 1001 ordering preserved by TCP + ws.close send-buffer semantics",
+      "file": "acp-poc/bridge/src/index.ts",
+      "lines": "183-204",
+      "description": "The loop sends the JSON frame first then calls ws.close(1001, ...). The `ws` library flushes queued outbound frames before the close-handshake CLOSE frame. Browser receives bridge/agent_died notification (applyFrame drops it, as comments document), then the close event fires with code 1001 -> connection machine goes `ready|hydrating|connecting -> exited`. Ordering is guaranteed by TCP stream + ws lib behavior; no regression. Pre-existing note: adversarial network conditions (e.g., explicit SO_LINGER=0) could drop the buffered frame, but the browser's behavior is identical whether or not the frame arrives (the close code 1001 alone is sufficient to enter `exited`)."
+    }
+  ],
+  "residual_risks": [
+    "Double-apply on second-tab open: a second ws client that opens while an existing session is mid-turn will (a) buffer live frames during `hydrating`, (b) receive a bridge/get_history snapshot that already includes those frames' effects (fanOut records to history BEFORE sending), then (c) drain the buffer and re-apply. Observable as: message text doubled, tool-call transitions re-applied (idempotent for terminals, but content arrays overwritten with a stale copy). Pre-existing from the WS refactor; not introduced here, but moving into the machine did not fix it. A version stamp or per-frame idempotency key would close it.",
+    "Plan-synth suppression can stick across turn boundary if a real `plan` frame arrives AFTER PROMPT_SETTLED (extremely late agent frame). planSynthFSM transitions to `realPlanSeen` but there's no PROMPT_SETTLED to follow, so the next turn starts with planSynthFSM at `realPlanSeen` and suppresses synthesis for the entire next turn. Pre-existing parity with the old `sawRealPlanThisTurn` boolean; origin-doc and PR notes treat this as out of scope.",
+    "Three-caller session/new duplicate dispatch (see finding above) persists from the original sessionNewInFlight guard. The machine's silent-drop of SESSION_NEW_REQUESTED in creatingSession plus the post-await `matches('active')` re-check keeps the CLIENT view consistent but does not prevent a second session/new from reaching the agent."
+  ],
+  "testing_gaps": [
+    "No browser-side unit test mirrors bridge/src/history.test.ts's terminal-sticky cases (completed-then-failed, failed-then-completed) against web/index.html's applyToolCallUpdate. The machine definitions are duplicated by design (no-bundler constraint); a divergence would not be caught. Consider either (a) an integration probe that drives both reducers with identical frame sequences and compares snapshots, or (b) extracting the tiny pure helper (advanceToolCallStatus + reduceToolCallUpdate) as a plain JS module readable from both sides.",
+    "No test for the `ensureSessionNew` three-caller interleaving that can duplicate session/new dispatch to the agent. A unit test that uses a stub AcpStdio (resolves on N-th call, tracks call count) and drives three concurrent ensureSessionNew() calls with an intervening failure would pin current behavior.",
+    "No test for the bootstrap path that asserts openWs() is called exactly once (before any WS_OPEN arrives) and exactly once per subsequent reconnectWaiting->connecting entry. Regression-proof the subscriber contract.",
+    "No test exercising AGENT_DIED interaction when state is `creatingSession` (stdio dies mid-session/new). Currently relies on acp-stdio `die()` sequencing pendingOutbound rejection before the onDeath callback; if that order were ever reversed, the machine could leak a stuck `creatingSession` state.",
+    "No test for second-tab double-apply scenario. Open two WS clients, fan out a message during tab 2's `hydrating`, confirm tab 2's rendered state matches tab 1's after both finish."
+  ]
+}

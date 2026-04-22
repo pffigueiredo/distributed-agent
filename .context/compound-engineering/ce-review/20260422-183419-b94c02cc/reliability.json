@@ -1,0 +1,106 @@
+{
+  "reviewer": "reliability",
+  "findings": [
+    {
+      "id": "rel-1",
+      "title": "Reconnect retry budget resets on every `ready` entry — enables unbounded retry loop on a flapping server",
+      "severity": "high",
+      "confidence": 0.85,
+      "file": "acp-poc/web/index.html",
+      "lines": "319-335",
+      "summary": "`ready.entry: \"resetBudget\"` sets `retryBudget: 1` every time the machine transitions into `ready`. The design comment claims this is a \"one-shot reconnect,\" but the budget is per-ready-cycle, not per-session. If the bridge flaps (accept → briefly land in `ready` after hydration → drop), the loop becomes: ready(budget=1) → WS_CLOSE → reconnectWaiting(budget=0) → after 500ms → connecting → hydrating → ready(budget=1) → ... This is a fixed-500ms retry poll with no exponential backoff, no jitter, and no global cap. A misbehaving bridge or partial network outage would generate continuous reconnect storms at 2 Hz per browser tab.",
+      "impact": "A browser reconnecting every 500ms against a struggling bridge amplifies load on the already-strained server. Multiple tabs multiply this. EventSource's native auto-reconnect (which this code replaces) has exponential backoff per the HTML spec — this replacement is strictly weaker on reliability.",
+      "recommendation": "Either (a) track the retry budget on session identity (reset only on fresh page load / new sessionId), (b) add exponential backoff with jitter in `reconnectWaiting.after` (e.g., 500ms, 1s, 2s, 5s capped), or (c) require a minimum `ready` dwell time (e.g., 30 seconds) before resetting the budget, so flapping is distinguished from stable reconnect."
+    },
+    {
+      "id": "rel-2",
+      "title": "`planSynthFSM` can latch `realPlanSeen` across turn boundaries via late `REAL_PLAN_FRAME`",
+      "severity": "medium",
+      "confidence": 0.80,
+      "file": "acp-poc/bridge/src/machines/session-machine.ts and acp-poc/bridge/src/index.ts",
+      "lines": "session-machine.ts:165-179, index.ts:116-123",
+      "summary": "`planSynthFSM.awaitingSignal` accepts `REAL_PLAN_FRAME` regardless of whether `turnFSM` is `idle` or `inFlight`. The dispatcher in `onNotification` gates only on `snap.matches(\"active\")`, not on `turnFSM.inFlight`. Sequence: turn N runs → PROMPT_SETTLED resets planSynthFSM to awaitingSignal → a late-arriving `session/update { sessionUpdate: \"plan\" }` from opencode (after the turn's `stopReason` reply but still being drained from the stdout buffer) fires REAL_PLAN_FRAME → planSynthFSM flips to realPlanSeen → next turn starts with plan-synth suppressed, so any `tool_call_update` from todowrite-style synthesis is dropped erroneously.",
+      "impact": "Next turn's plan panel in the browser silently loses synthesized plan frames because the bridge thinks a real plan was already emitted. User sees an empty or stale plan where one should exist. The plan 002 design comment explicitly calls out \"plan-synth gating resets automatically at every turn boundary\" as a motivation — this code does not achieve that invariant.",
+      "recommendation": "Nest `planSynthFSM` inside `turnFSM.inFlight` rather than at the `active` parallel root, OR guard the dispatcher: only send `REAL_PLAN_FRAME` when `snap.matches({ active: { turnFSM: \"inFlight\" } })`. A unit test that sends PROMPT_STARTED → REAL_PLAN_FRAME → PROMPT_SETTLED → REAL_PLAN_FRAME → PROMPT_STARTED and asserts planSynthFSM is `awaitingSignal` at the start of turn 2 would lock this in."
+    },
+    {
+      "id": "rel-3",
+      "title": "`ensureSessionNew` fall-through dispatches a second concurrent `session/new` to opencode after the first caller fails",
+      "severity": "medium",
+      "confidence": 0.75,
+      "file": "acp-poc/bridge/src/index.ts",
+      "lines": "568-602",
+      "summary": "When caller A's `session/new` fails and the machine transitions to `noSession`, a concurrent caller B (waiting in `waitForSessionState`) resolves, falls through, and dispatches its own `session/new` via `a.sendRequest(\"session/new\", params)`. The comment at 606-608 acknowledges this as \"defensive, but...the stdio ACP serializes session/new calls\" — but nothing in `acp-stdio.ts` actually serializes method calls by name; `sendRequest` only increments `nextId`. If caller A's \"failure\" was in fact a timeout on our side (the agent is still working on the session/new), caller B has now sent a second in-flight `session/new` to the agent with no interlock.",
+      "impact": "Agent receives two concurrent `session/new` requests. Depending on opencode behavior, this may (a) return two different sessionIds with one orphaned, (b) refuse the second with an error — exposing it to caller B unnecessarily, or (c) create two sessions with the bridge only wiring up one. The `SESSION_NEW_SETTLED` race check at 609-613 catches the case where caller B's dispatch lands after caller A's success, but not the case where two session/new requests are in-flight simultaneously.",
+      "recommendation": "After caller A fails, caller B should either (a) reply with the same error to its client without dispatching (trading idempotent retry for simpler semantics), or (b) dispatch but re-enter `creatingSession` so a caller C observes the in-flight second attempt rather than piling on a third. Currently no such interlock exists on the fall-through path."
+    },
+    {
+      "id": "rel-4",
+      "title": "`waitForSessionState` subscriptions leak if the predicate never fires",
+      "severity": "low",
+      "confidence": 0.70,
+      "file": "acp-poc/bridge/src/index.ts",
+      "lines": "83-99",
+      "summary": "`waitForSessionState` subscribes to the session actor and only unsubscribes when the predicate matches. If the caller's WebSocket closes while waiting (e.g., browser tab closes mid-session/new), the subscription remains attached to the actor until the predicate eventually fires. More concerning: if the machine hangs in `creatingSession` indefinitely (e.g., `a.sendRequest(\"session/new\")` blocks with no timeout — see rel-5), the subscriber never resolves and accumulates across reconnects.",
+      "impact": "Memory leak; Set of dead subscriber callbacks grows over time. At PoC scale this is harmless, but a forgotten subscription holding a closure over `ws` and `id` keeps those references alive.",
+      "recommendation": "Accept a lifetime token (e.g., an AbortSignal tied to `ws.on(\"close\")`) so the subscriber detaches when the client goes away. Also add a safety timeout around the await so pathological cases resolve to an error rather than hanging."
+    },
+    {
+      "id": "rel-5",
+      "title": "No timeout on `a.sendRequest(\"session/new\")` — a stuck opencode subprocess hangs the call indefinitely",
+      "severity": "medium",
+      "confidence": 0.85,
+      "file": "acp-poc/bridge/src/index.ts and acp-poc/bridge/src/acp-stdio.ts",
+      "lines": "index.ts:593-602, acp-stdio.ts:211-222",
+      "summary": "`a.sendRequest(method, params)` in `acp-stdio.ts` has no timeout — the returned promise only settles when opencode replies or the subprocess dies (`die()` rejects all `pendingOutbound`). In `ensureSessionNew`, `await a.sendRequest(\"session/new\", params)` can hang indefinitely if opencode accepts the request but never replies (hang, deadlock, very slow model). The session machine stays in `creatingSession`, every new client joins `waitForSessionState`, and none of them ever get a reply. The WS heartbeat (20s ping) doesn't help because the bridge is alive — only opencode is wedged.",
+      "impact": "Stuck opencode subprocess → all client session/new requests accumulate without reply → all subscribers pile up in the actor → client-side RPC_TIMEOUT_MS (120s) eventually fires, client disconnects, but the bridge side keeps the subscription and the in-flight sendRequest forever. No self-healing.",
+      "recommendation": "Add a per-request timeout in `acp-stdio.ts.sendRequest` (e.g., 60s for session/new, longer for session/prompt) that rejects the pending entry and optionally triggers `die(\"request timeout\")` to force a subprocess restart. At minimum, wrap the session/new dispatch in `Promise.race` with a timeout in `ensureSessionNew`."
+    },
+    {
+      "id": "rel-6",
+      "title": "Browser's `doHydrate` reconnect has no retry within the session — one failed `bridge/get_history` exits permanently",
+      "severity": "medium",
+      "confidence": 0.85,
+      "file": "acp-poc/web/index.html",
+      "lines": "303-317, 1373-1412",
+      "summary": "`HYDRATION_FAILED` transitions directly to `exited` (final state) with no retry. `doHydrate` itself calls three RPCs serially (initialize → session/new → bridge/get_history). On reconnect, only `bridge/get_history` runs — but if that single RPC times out or errors (transient bridge stall, network blip during the 120s window), the browser gives up entirely and shows the banner. The user must reload the page to recover a session the bridge still has intact.",
+      "impact": "Transient hydration failure = forced reload, even though the bridge-side session is still healthy. This converts a momentary issue into a user-visible fatal error.",
+      "recommendation": "Route `HYDRATION_FAILED` through the retry-budget logic (`reconnectWaiting` with a backoff) rather than straight to `exited`, or distinguish hydration failures by cause (`WS still open but RPC timed out` vs. `WS closed during hydrate`). A simple fix: `HYDRATION_FAILED → reconnectWaiting (guard: hasRetryBudget) else exited`."
+    },
+    {
+      "id": "rel-7",
+      "title": "`onDeath` sends `AGENT_DIED` synchronously after `ws.close(1001)` — the close callback fires later and is a no-op, but depends on event-loop ordering",
+      "severity": "low",
+      "confidence": 0.60,
+      "file": "acp-poc/bridge/src/index.ts",
+      "lines": "183-204",
+      "summary": "`onDeath` iterates `snap.context.wsClients`, calls `ws.close(1001)` on each (fires a 'close' event asynchronously), then sends `AGENT_DIED` synchronously. Because `AGENT_DIED` is synchronous, it wins the race — `clearSession` empties `wsClients` before any 'close' event fires. The subsequent `WS_CLIENT_DETACHED` events operate on an already-empty set (harmless no-ops via Set.delete of absent keys). This works today but is fragile: if XState changes transition semantics to be microtask-deferred, or if a future change hoists something between the `ws.close` and `sessionActor.send`, the ordering could invert and `clearSession` could race with `detachClient`.",
+      "impact": "Currently safe. Future-fragility: any refactor that makes the `sessionActor.send` path async (e.g., an observed action) would expose a TOCTOU between close-event-detach and clearSession.",
+      "recommendation": "Send `AGENT_DIED` *before* calling `ws.close(1001)` so the ordering is explicit and unambiguous. The `wsClients` set is already captured in the loop's iterable (via `snap.context.wsClients`), so iteration is unaffected by the intervening clearSession."
+    },
+    {
+      "id": "rel-8",
+      "title": "`fanOut` does not handle `ws.send` errors — a broken client can swallow a frame silently",
+      "severity": "low",
+      "confidence": 0.70,
+      "file": "acp-poc/bridge/src/index.ts",
+      "lines": "65-77",
+      "summary": "`fanOut` calls `ws.send(line)` with no try/catch and no callback. Node's `ws` library does invoke send synchronously if the socket is in OPEN state, but send errors (backpressure blowups, encoding errors, mid-frame socket destruction) are silently dropped. The frame is recorded in history so hydration recovers it on next reconnect — but if the send error leaves the WS in a half-dead state that never triggers 'close', the client misses live frames until the heartbeat (20s) terminates it.",
+      "impact": "One broken client per session can see up to 20 seconds of silent frame loss before heartbeat culls it. Other clients are unaffected because each send is independent.",
+      "recommendation": "Pass an error callback to `ws.send(line, (err) => { if (err) ws.terminate(); })` so a send failure immediately closes the socket, triggering the browser's reconnect path within milliseconds rather than waiting for heartbeat."
+    }
+  ],
+  "residual_risks": [
+    "The session-machine.test.ts does not cover cross-turn plan-synth leakage (finding rel-2). A test that simulates a late REAL_PLAN_FRAME after PROMPT_SETTLED would have caught this before review.",
+    "No test covers the `ensureSessionNew` fall-through concurrency path where caller A fails and caller B dispatches (finding rel-3). Existing tests only check the double-SESSION_NEW_REQUESTED no-op case.",
+    "No integration test exercises reconnect budget exhaustion against a flapping bridge (finding rel-1). The budget logic is only unit-tested in isolation via synthetic WS_OPEN/WS_CLOSE events.",
+    "opencode subprocess hang behavior is not modeled (finding rel-5); verify-stdio.ts exists but doesn't simulate slow/stuck responses."
+  ],
+  "testing_gaps": [
+    "Add a session-machine test: REAL_PLAN_FRAME received in awaitingSignal while turnFSM is idle — either it's rejected (desired) or flips to realPlanSeen (current bug, rel-2).",
+    "Add a connection-machine test that drives ready → WS_CLOSE (non-1001) → reconnectWaiting → connecting → hydrating → ready repeatedly, asserting the budget behavior and a max-attempts cap if one is introduced.",
+    "Add an integration test: two concurrent session/new callers, the agent rejects the first — verify the second does not cause a second stdio session/new dispatch (rel-3).",
+    "Add a timeout test for acp-stdio sendRequest: a deliberately unresponsive mock subprocess should cause sendRequest to reject within a bounded window (rel-5).",
+    "Add a test for doHydrate on reconnect: if bridge/get_history rejects once, browser retries within budget rather than going straight to exited (rel-6)."
+  ]
+}

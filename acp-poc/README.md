@@ -106,6 +106,24 @@ Run the post-port bridge with `npm run dev` in `acp-poc/bridge/` as before; the 
 
 **Not exercised by automated tests.** The HTML's state reducer is inspected by manual browser use; no Playwright harness is set up in this PoC. A future production implementation should stand up a browser-driven E2E check (the `docs/solutions/best-practices/headless-probe-vs-browser-parity-2026-04-22.md` learning applies).
 
+### Local dev setup — optional Stately skill
+
+State-machine work on this PoC (plan `docs/plans/2026-04-22-003-refactor-xstate-state-machines-plan.md` and later) benefits from the [statelyai/skills](https://github.com/statelyai/skills) Claude skill pack. Install once per machine:
+
+```sh
+npx -y skills add statelyai/skills -y -g
+```
+
+This writes to `~/.agents/skills/` and symlinks into `~/.claude/skills/` — no repo files are touched. The `xstate-v5` skill provides curated v5 design and review guidance; the `readme` skill is unrelated. Not required to run the PoC; required only if you want the skill available during design/review tasks.
+
+## State-machine follow-up — XState v5 port (2026-04-22)
+
+After the WS port, the bridge's ad-hoc state flags (`activeSession`, `sessionNewInFlight`, `session.turnInFlight`, `session.sawRealPlanThisTurn`) and the browser's (`hydrationComplete`, `reconnectAttempted`, `state.agentExited`, `state.turnInFlight`, `state.streamingThoughtActive`) were refactored onto [XState v5](https://stately.ai/docs/xstate) state machines (plan `docs/plans/2026-04-22-003-refactor-xstate-state-machines-plan.md`). Wire-shape and the thirteen UI requirements are unchanged; the refactor is purely structural.
+
+The bridge owns one `sessionActor` (`acp-poc/bridge/src/machines/session-machine.ts`) whose hierarchy models `noSession → creatingSession → active` with parallel `turnFSM` + `planSynthFSM` children; tool-call status advancement goes through a pure-transition `toolCallMachine` (`acp-poc/bridge/src/machines/tool-call-machine.ts`). The browser has one `connectionActor` (connecting → hydrating → ready → reconnectWaiting → exited), one `turnActor`, and a mirrored `toolCallMachine` inline in `acp-poc/web/index.html`. Eleven new bridge tests (`src/machines/session-machine.test.ts`) pin down every declared transition without spinning up WS or stdio.
+
+The tradeoffs — what collapsed, what cost a line, what couldn't be shared due to the no-bundler constraint — are captured in [`docs/solutions/best-practices/xstate-v5-for-acp-poc-2026-04-22.md`](../docs/solutions/best-practices/xstate-v5-for-acp-poc-2026-04-22.md).
+
 ---
 
 *Artifact disposition: this codebase is tagged conceptually as `v0-stdio-viability` and is not meant to iterate into production. The README above is the deliverable. If the 005 decision commits and someone productionizes, start from the architecture and the TODO list — don't extend this bridge.*

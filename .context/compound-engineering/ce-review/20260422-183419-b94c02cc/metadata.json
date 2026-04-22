@@ -1,0 +1,29 @@
+{
+  "run_id": "20260422-183419-b94c02cc",
+  "branch": "refactor/xstate-state-machines",
+  "head_sha": "8e3d20d5be8b367ea012a06722b061c6adc807dd",
+  "base_ref": "feat/websocket-implementation",
+  "base_sha": "8e3d20d5be8b367ea012a06722b061c6adc807dd",
+  "plan_path": "docs/plans/2026-04-22-003-refactor-xstate-state-machines-plan.md",
+  "plan_source": "explicit",
+  "mode": "autofix",
+  "verdict": "Ready with fixes",
+  "reviewers_dispatched": [
+    "correctness",
+    "testing",
+    "maintainability",
+    "project-standards",
+    "agent-native",
+    "learnings-researcher",
+    "kieran-typescript",
+    "reliability",
+    "adversarial",
+    "julik-frontend-races"
+  ],
+  "reviewers_succeeded": 10,
+  "reviewers_failed": 0,
+  "total_findings_before_dedup": 55,
+  "safe_auto_fixes_applied": 6,
+  "residual_actionable_findings": 9,
+  "completed_at": "2026-04-22T18:45:00Z"
+}

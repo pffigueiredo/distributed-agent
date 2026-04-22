@@ -1,0 +1,124 @@
+{
+  "run_id": "20260422-183419-b94c02cc",
+  "reviewer": "agent-native-architecture",
+  "diff_base": "8e3d20d5be8b367ea012a06722b061c6adc807dd",
+  "summary": "Refactor swaps four module-level variables (activeSession, sessionNewInFlight, turnInFlight, sawRealPlanThisTurn) for a single XState v5 sessionMachine actor and pulls tool-call terminality into a tool-call machine. No ACP wire surface is added or removed; no agent-facing tool is added or removed. All seven operations called out in the brief (session/new, session/prompt, session/cancel, bridge/get_history, bridge/revert, pending-permission replay, bridge/agent_died) are structurally preserved: every `activeSession.X` read is replaced by `sessionActor.getSnapshot().context.X` under a `matches(\"active\")` guard, and every mutation becomes an equivalent event send. Parity is maintained.",
+  "verdict": "PASS",
+  "score": {
+    "high_priority_capabilities_agent_accessible": "7/7",
+    "note": "session/new, session/prompt, session/cancel, bridge/get_history, bridge/revert, session/request_permission replay, and bridge/agent_died all preserve pre-refactor semantics."
+  },
+  "capability_map": [
+    {
+      "operation": "session/new",
+      "handler": "acp-poc/bridge/src/index.ts:537-540 → ensureSessionNew() at :555-625",
+      "pre_refactor": "activeSession null-check + sessionNewInFlight Promise guard",
+      "post_refactor": "sessionActor states noSession/creatingSession/active; concurrent callers subscribe via waitForSessionState",
+      "parity": "preserved",
+      "notes": "Three branches (already-active / in-flight / cold) mirror the three pre-refactor branches. Idempotent reply from context.newResponse equals prior activeSession.newResponse."
+    },
+    {
+      "operation": "session/prompt",
+      "handler": "acp-poc/bridge/src/index.ts:498-532",
+      "pre_refactor": "turnInFlight boolean + sawRealPlanThisTurn reset in try/finally",
+      "post_refactor": "turnFSM idle↔inFlight; planSynthFSM auto-resets on PROMPT_SETTLED",
+      "parity": "preserved",
+      "notes": "Same ERR_NO_SESSION / ERR_TURN_IN_FLIGHT / ERR_INVALID_PARAMS mapping. resetActiveParts() still called in finally."
+    },
+    {
+      "operation": "session/cancel",
+      "handler": "acp-poc/bridge/src/index.ts:426-429 (notification fall-through)",
+      "pre_refactor": "forwarded as notification to agent",
+      "post_refactor": "unchanged — notification branch untouched by diff",
+      "parity": "preserved",
+      "notes": "Browser emits as notification (no id); routed through `a.sendNotification`, not gated by session state."
+    },
+    {
+      "operation": "bridge/get_history",
+      "handler": "acp-poc/bridge/src/index.ts:432-445",
+      "pre_refactor": "activeSession.history.snapshot()",
+      "post_refactor": "sessionActor.getSnapshot().context.history.snapshot() under matches(\"active\")",
+      "parity": "preserved",
+      "notes": "Same snapshot shape (history.ts unchanged in signature). Same ERR_NO_SESSION / ERR_INVALID_PARAMS responses."
+    },
+    {
+      "operation": "bridge/revert",
+      "handler": "acp-poc/bridge/src/index.ts:447-493",
+      "pre_refactor": "activeSession.turnInFlight + activeSession.history.removeFromPart",
+      "post_refactor": "matches({active:{turnFSM:\"inFlight\"}}) + context.history.removeFromPart",
+      "parity": "preserved",
+      "notes": "x_part_removed broadcast loop unchanged; iterates snap.context.wsClients. Same partId validation (PART_ID_CHAR_CAP=256)."
+    },
+    {
+      "operation": "pending-permission replay on WS attach",
+      "handler": "acp-poc/bridge/src/index.ts:326-343",
+      "pre_refactor": "if (activeSession) { wsClients.add(ws); for (const pr of activeSession.history.getPendingPermissions()) ws.send(...) }",
+      "post_refactor": "WS_CLIENT_ATTACHED event (attaches in any state) + matches(\"active\") guard before replay loop",
+      "parity": "preserved",
+      "notes": "Behavioral equivalence confirmed. One semantic refinement: pre-refactor skipped attach entirely if !activeSession; post-refactor always attaches to context.wsClients but fan-out remains gated on matches(\"active\"). Net observable behavior identical because (a) no fan-out happens in noSession/creatingSession and (b) WS_CLIENT_DETACHED removes on close. If a client opens during creatingSession it will auto-receive fan-out once active — strictly more correct than prior."
+    },
+    {
+      "operation": "bridge/agent_died",
+      "handler": "acp-poc/bridge/src/index.ts:183-204 (a.onDeath)",
+      "pre_refactor": "direct activeSession = null; iterate activeSession.wsClients",
+      "post_refactor": "AGENT_DIED event → clearSession action clears context atomically; iterate snap.context.wsClients before send",
+      "parity": "preserved",
+      "notes": "Close code 1001 unchanged. Snapshot captured before AGENT_DIED send (line 184), so wsClients is populated for the close broadcast loop. Correct ordering."
+    },
+    {
+      "operation": "agent-initiated requests (session/request_permission, fs/*, terminal/*)",
+      "handler": "acp-poc/bridge/src/index.ts:158-181 (a.onAgentRequest)",
+      "pre_refactor": "REFUSED_AGENT_METHOD regex blocks fs/terminal; otherwise fanOut",
+      "post_refactor": "identical; `if (!isActive()) return` replaces `if (!activeSession) return`",
+      "parity": "preserved",
+      "notes": "No new agent-initiated surface introduced. fs/* and terminal/* still refused at bridge."
+    }
+  ],
+  "findings": {
+    "critical": [],
+    "warnings": [],
+    "observations": [
+      {
+        "title": "Dead helper: currentSessionId",
+        "location": "acp-poc/bridge/src/index.ts:61-63",
+        "description": "The `currentSessionId()` helper is defined but has no callers (ripgrep confirms single occurrence in the codebase). Either inline where needed in a future change or remove to match the repo-wide 'Delete dead code' rule.",
+        "impact": "none on wire surface; style only",
+        "confidence": 0.95
+      },
+      {
+        "title": "WS attach now occurs in any machine state",
+        "location": "acp-poc/bridge/src/index.ts:326 (WS_CLIENT_ATTACHED handled at root of sessionMachine)",
+        "description": "Pre-refactor, a WS that connected while activeSession was null was not recorded anywhere and simply received no fan-out until a later session/new attached it (via the legacy `activeSession.wsClients.add(ws)` inside the session/new handler — which the refactor removed). Post-refactor, the WS is in context.wsClients from connection onward; fan-out is still correctly gated on matches(\"active\"), so pre-session frames do not leak. This is a semantic improvement, not a regression, but worth noting: a client that opens during creatingSession will now auto-receive frames once SESSION_NEW_SETTLED fires, without needing a follow-up session/new from that client. The pending-permission replay at lines 331-343 handles the common reconnect-after-active case correctly.",
+        "impact": "strictly expanded surface availability for the same operations; no new operations",
+        "confidence": 0.85
+      },
+      {
+        "title": "Concurrent session/new fallback preserves prior semantics",
+        "location": "acp-poc/bridge/src/index.ts:571-580",
+        "description": "When two callers race session/new and the first fails (SESSION_NEW_FAILED → noSession), the second's `waitForSessionState(s => !s.matches(\"creatingSession\"))` resolves in noSession and falls through to its own SESSION_NEW_REQUESTED. Matches the pre-refactor 'try { await sessionNewInFlight } catch { /* fall through */ }' behavior. Comment at :607-613 correctly notes stdio ACP serializes these.",
+        "impact": "none; verification note",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "whats_working_well": [
+    "Snapshot-before-event ordering in onDeath (line 184 reads wsClients, then sends AGENT_DIED which clears them) prevents losing the close-code broadcast.",
+    "fanOut() captures a single snapshot at entry and uses it for both history.append and the wsClients iteration — no torn reads between recording and broadcasting.",
+    "Plan-synth gating (REAL_PLAN_FRAME / PROMPT_SETTLED) makes the 'suppress synthesis once a real plan was seen, reset at turn boundary' invariant declarative; session-machine.test.ts lines 89-106 pin it down.",
+    "Tool-call terminality is now enforced by two `type: \"final\"` states in toolCallMachine — XState drops late transitions, so the prior four `if (!alreadyTerminal)` guards in reduceToolCallUpdate cannot drift.",
+    "Agent surface refusal (fs/*, terminal/*) is unchanged and still fires before any session-state check, preserving the initialize-time capability advertisement contract."
+  ],
+  "intent_checks": {
+    "no_new_user_actions": true,
+    "no_new_agent_tools": true,
+    "reachability_preserved": {
+      "session/new": true,
+      "session/prompt": true,
+      "session/cancel": true,
+      "bridge/get_history": true,
+      "bridge/revert": true,
+      "pending_permission_replay": true,
+      "bridge/agent_died": true
+    }
+  }
+}

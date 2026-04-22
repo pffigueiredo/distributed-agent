@@ -147,6 +147,41 @@ test("terminal status is sticky — a late completed after failed stays failed",
   assert.equal(tc.error, "boom");
 });
 
+test("terminal status is sticky in the other direction — a late failed after completed stays completed", () => {
+  const h = new SessionHistory(SID);
+  h.append(update("tool_call", { toolCallId: "t1", status: "pending" }));
+  h.append(update("tool_call_update", {
+    toolCallId: "t1",
+    status: "completed",
+    rawOutput: { ok: true },
+  }));
+  h.append(update("tool_call_update", {
+    toolCallId: "t1",
+    status: "failed",
+    content: [{ type: "text", text: "late failure" }],
+  }));
+  const tc = h.snapshot().toolCalls[0]!;
+  assert.equal(tc.status, "completed", "late failed must not overwrite completed");
+  assert.deepEqual(tc.rawOutput, { ok: true }, "payload from completed is preserved");
+  assert.equal(tc.error, null, "no error string is set when starting terminal was completed");
+});
+
+test("unknown tool_call_update status is dropped — state stays where it was", () => {
+  // The tool-call state machine only declares transitions for the four
+  // canonical statuses. An unrecognized status (e.g. a future `cancelled`)
+  // is silently ignored by the machine, so the reducer leaves `call.status`
+  // at its prior value rather than letting a typo blast through.
+  const h = new SessionHistory(SID);
+  h.append(update("tool_call", { toolCallId: "t1", status: "pending" }));
+  h.append(update("tool_call_update", { toolCallId: "t1", status: "in_progress" }));
+  h.append(update("tool_call_update", {
+    toolCallId: "t1",
+    status: "cancelled" as unknown as "completed", // intentionally unknown
+  }));
+  const tc = h.snapshot().toolCalls[0]!;
+  assert.equal(tc.status, "in_progress");
+});
+
 test("resetActiveParts forces a fresh part on the next delta", () => {
   const h = new SessionHistory(SID);
   h.append(update("agent_message_chunk", { content: { text: "turn 1" } }));

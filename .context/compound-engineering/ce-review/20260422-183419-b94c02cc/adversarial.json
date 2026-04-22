@@ -1,0 +1,196 @@
+{
+  "reviewer": "adversarial",
+  "findings": [
+    {
+      "title": "Composition failure: ensureSessionNew race re-introduces concurrent session/new stdio calls despite the machine",
+      "severity": "high",
+      "confidence": 0.88,
+      "autofix_class": "advisory",
+      "owner": "human",
+      "file": "acp-poc/bridge/src/index.ts",
+      "line_hint": "555-625",
+      "evidence": [
+        "Three clients A, B, C connect and each send session/new while the bridge is in noSession.",
+        "Step 1: Client A is scheduled first. In ensureSessionNew it hits step 3 (noSession), calls sessionActor.send({type: 'SESSION_NEW_REQUESTED'}) → state=creatingSession, then awaits a.sendRequest('session/new', params).",
+        "Step 2: Client B runs next. ensureSessionNew sees creatingSession → awaits waitForSessionState((s) => !s.matches('creatingSession')). B's subscription is now registered on sessionActor.",
+        "Step 3: Client C runs. Same branch — also awaits waitForSessionState. Two active subscriptions, both waiting for the next non-creatingSession transition.",
+        "Step 4: A's sendRequest rejects (e.g. acp stdio EPIPE mid-call). The catch block dispatches SESSION_NEW_FAILED → state transitions creatingSession → noSession. Both B's and C's subscriptions fire synchronously inside sessionActor.send: both predicates return true, both resolve their promises, both unsubscribe.",
+        "Step 5: B's microtask resumes first. It reads snap (from waitForSessionState's resolve value), sees snap.matches('active') is false, and falls through to step 3. It dispatches sessionActor.send({type: 'SESSION_NEW_REQUESTED'}) → state=creatingSession. Then it hits `await a.sendRequest('session/new', params)` — a second stdio call (B's) goes out.",
+        "Step 6: C's microtask resumes next. Its local `snap` value is still the one captured at waitForSessionState's resolve (noSession). C's code path NEVER re-reads sessionActor.getSnapshot() before dispatching. C unconditionally runs sessionActor.send({type: 'SESSION_NEW_REQUESTED'}) — the machine is in creatingSession, which has no SESSION_NEW_REQUESTED transition, so it is SILENTLY DROPPED. But C then still runs `await a.sendRequest('session/new', params)` — a third concurrent stdio session/new call.",
+        "Step 7: When A's failure finishes unwinding, opencode now sees two (or three, counting Node's scheduling) overlapping session/new requests on the ACP stdio channel. In best case they serialize and create two distinct sessions; whichever settles last loses to the SESSION_NEW_SETTLED race handled at line 609-613. In worst case (since `session/new` mints fresh sessionIds on the agent side) the second session's resources leak — no cleanup is scheduled for the second successful result when it arrives at line 609 and sees matches('active').",
+        "Root cause: the old sessionNewInFlight Promise was a true serializing lock. The replacement (waitForSessionState + fall-through dispatch) introduces a TOCTOU window between waitForSessionState resolving and sessionActor.send fire. Nothing re-checks the machine state inside the microtask — the `snap` local is stale as soon as the first fall-through caller dispatches SESSION_NEW_REQUESTED.",
+        "The test 'double SESSION_NEW_REQUESTED is a no-op' covers ONLY that the machine drops the second event. It does NOT cover that both callers proceed to run sendRequest anyway."
+      ],
+      "suggested_fix": "After waitForSessionState resolves and the `snap.matches('active')` short-circuit fails, re-read sessionActor.getSnapshot() and check matches('creatingSession') — if true, recursively waitForSessionState again. Or: funnel the 'not in active after wait' case back through `ensureSessionNew(ws, id, a, rawParams)` recursively so only one caller is ever in step-3 dispatch.",
+      "residual_risk": "If opencode's stdio truly serializes session/new, the leaked orphan session may be invisible in the current PoC but will surface in any future agent that doesn't."
+    },
+    {
+      "title": "Regression: initial WebSocket connect failure (code 1006) permanently exits the browser — no retry",
+      "severity": "high",
+      "confidence": 0.92,
+      "autofix_class": "advisory",
+      "owner": "human",
+      "file": "acp-poc/web/index.html",
+      "line_hint": "293-339",
+      "evidence": [
+        "Connection machine declares `connecting` with only two transitions on WS_CLOSE: `{ target: 'exited', guard: 'isCode1001' }` and `{ target: 'exited' }`. No reconnectWaiting arm.",
+        "Scenario: bridge is briefly unreachable at page load (TCP RST, DNS flake, bridge still binding the port after a restart — code 1006).",
+        "Step 1: Browser opens page, connectionMachine starts in `connecting`, appendMeta('connecting…') and openWs() fire.",
+        "Step 2: WebSocket construction succeeds, but the underlying TCP handshake fails (bridge not yet listening).",
+        "Step 3: ws `close` event fires with ev.code=1006 before `open` ever fires.",
+        "Step 4: connectionActor.send({type: 'WS_CLOSE', code: 1006}) → transitions through the `connecting.on.WS_CLOSE` table. Guards evaluated in order: isCode1001 → false; no hasRetryBudget clause for `connecting`; falls to `{ target: 'exited' }`. State is now `exited`.",
+        "Step 5: onStateChange fires appendMeta('[session ended]', 'err'), banner shows. Reload is the only remedy.",
+        "Contrast with old behavior at 8e3d20d: handleWsClose on initial-connect close with code!=1000/1001 entered the reconnectAttempted=false branch, scheduled a 500ms retry via setTimeout, called openWs() again. The old code retried initial connection failures. The new code does not.",
+        "This is observable in any dev workflow where the page is open while the bridge is being restarted — the new code demands a manual reload where the old code self-recovered."
+      ],
+      "suggested_fix": "Add `{ target: 'reconnectWaiting', guard: 'hasRetryBudget' }` to the connecting.on.WS_CLOSE array before the fallback `{ target: 'exited' }`. Mirrors the hydrating and ready transition tables. Fixes the initial-connect and pre-open drop cases uniformly.",
+      "residual_risk": "Manual smoke test of Plan 002's R6 ('no behavior change') may have been done with the bridge already up — the regression only surfaces in cold-start timing."
+    },
+    {
+      "title": "Cascade: AGENT_DIED during session/new leaves acp=null and machine stranded in creatingSession on first fall-through",
+      "severity": "medium",
+      "confidence": 0.72,
+      "autofix_class": "advisory",
+      "owner": "human",
+      "file": "acp-poc/bridge/src/index.ts",
+      "line_hint": "183-204, 555-625",
+      "evidence": [
+        "sessionMachine declares AGENT_DIED only on `active`. creatingSession does NOT declare it.",
+        "Step 1: Client dispatches session/new. State transitions noSession → creatingSession. Bridge calls a.sendRequest('session/new', params) — promise pending.",
+        "Step 2: The opencode subprocess dies (stdout close, exit, or EPIPE). acp-stdio fires its death callback. The bridge's onDeath handler at line 183 runs.",
+        "Step 3: onDeath reads snap = sessionActor.getSnapshot(); snap.matches('active') is FALSE (we are in creatingSession). The entire broadcast + AGENT_DIED send is guarded by `if (snap.matches('active'))`. So AGENT_DIED is NOT sent. The only effect is `acp = null` at line 203.",
+        "Step 4: A new WS client (or the same client retrying) connects. It dispatches session/new. ensureSessionNew: step 2 matches creatingSession → awaits waitForSessionState.",
+        "Step 5: Eventually the dead stdio's sendRequest promise rejects (child.stdin EPIPE or child.stdout close propagated). The catch arm at line 595 dispatches SESSION_NEW_FAILED → state=noSession. The waiting client's predicate resolves.",
+        "Step 6: The waiting client falls through to step 3 of ensureSessionNew. It dispatches SESSION_NEW_REQUESTED → creatingSession. It calls `acpEnsure()` via the top of handleWsMessage... wait, acpEnsure was called earlier in this request handler at line 390. The captured `a` variable still points to the DEAD stdio. sendRequest against the dead stdio returns Promise.reject(new Error('subprocess is dead')) (acp-stdio line 213).",
+        "Step 7: The caller's catch fires SESSION_NEW_FAILED → noSession. But no new acp was spawned! The next caller will call acpEnsure() → `if (acp) return acp;` at line 102 — acp is null (cleared at step 3), so a fresh child is spawned. OK, eventually recovers.",
+        "The residual concern: during the gap between step 3 (acp=null) and step 6, if AGENT_DIED was supposed to reset sawRealPlanThisTurn / turnInFlight, those states are irrelevant (we never entered active). But the machine is also in creatingSession when the subprocess has been dead for potentially seconds. During that window, `isActive()` is false, so fanOut is suppressed — correct. `a.onNotification` is never invoked — the dead stdio is quiet. So behaviorally it's a stall, not a corruption. Still: a reviewer expecting 'agent death always clears state' is wrong — mid-creation agent death is silently absorbed and the machine is rescued only by the stdio rejection.",
+        "Contrast with old code: sessionNewInFlight.finally cleared activeSession and sessionNewInFlight together; agent death during creation was handled by Promise rejection alone."
+      ],
+      "suggested_fix": "Add AGENT_DIED handler to creatingSession that targets noSession. Or: have onDeath dispatch a separate SESSION_CREATE_ABORTED event declared on creatingSession. Prevents the stall window.",
+      "residual_risk": "The stall is time-bounded by the pending sendRequest rejection, which in acp-stdio fires synchronously via `die()`. So in practice the window is microseconds."
+    },
+    {
+      "title": "Composition failure: browser turn machine has no exited terminal — agent death during a turn leaves turnInFlight forever",
+      "severity": "medium",
+      "confidence": 0.80,
+      "autofix_class": "advisory",
+      "owner": "human",
+      "file": "acp-poc/web/index.html",
+      "line_hint": "399-437, 1355-1367",
+      "evidence": [
+        "turnMachine has states: idle, inFlight (+ nested default/accumulatingThought/accumulatingMessage), cancelling. No 'aborted' / 'exited' state. PROMPT_SETTLED is the only exit from inFlight/cancelling.",
+        "Scenario: user submits a prompt; mid-turn the bridge goes down (code 1001 from onDeath).",
+        "Step 1: User clicks Send. turnActor.send({type: 'PROMPT_SUBMITTED'}) → state=inFlight.default. Then `await rpc({...method: 'session/prompt', ...})`.",
+        "Step 2: Bridge detects agent death. Calls ws.close(1001). Browser's sock 'close' handler runs at line 1355: iterates pendingRpcs and rejects them with Error('ws closed (code=1001)'). Sends connectionActor.send({type: 'WS_CLOSE', code: 1001}).",
+        "Step 3: The session/prompt rpc promise rejects → lands in the sendBtn's catch arm → appendMeta('prompt failed: ws closed (code=1001)', 'err'). Then finally: turnActor.send({type: 'PROMPT_SETTLED'}) → state=idle. OK, so this path DOES release the turn.",
+        "Revised scenario: same as above, but the user navigates away / refreshes before the finally block fires. Unlikely for a single-session PoC.",
+        "Different scenario: connectionMachine exits (e.g., via HYDRATION_FAILED) WITHOUT the ws ever closing cleanly. pendingRpcs map is NOT iterated in that path — only the `close` event handler at line 1355 does that. If HYDRATION_DONE was never sent but the WS is still open, no pending rpc was created yet for session/prompt. So this is moot.",
+        "The real turn-machine concern: the turn machine has no concept of `cancelling → idle on timeout`. CANCEL_REQUESTED → cancelling. If the session/cancel request fails (e.g. ws dropped between click and send), the finally block still fires PROMPT_SETTLED. BUT cancelling.on.PROMPT_SETTLED is declared → state=idle. So that works.",
+        "HOWEVER: the `finally` block only fires after the `await rpc(...)` promise settles. If the RPC TIMES OUT (10min PROMPT_TIMEOUT_MS) and the bridge is silently alive but the agent is stuck, the turn machine will sit in inFlight for 10 minutes. The timeout fires, promise rejects, finally runs, PROMPT_SETTLED. OK.",
+        "The deeper issue: there is no agent-died event declared on turnMachine. agentExited() returns true but turnInFlight() still returns true until PROMPT_SETTLED fires. Between WS close and the finally block, `renderControls` disables BOTH Send (agentExited OR turnInFlight) and Cancel (also agentExited OR not turnInFlight) → Cancel becomes disabled due to agentExited. So the user can't even cancel. The user sees 'session ended' banner and a disabled cancel button while the status pill still claims 'Thinking…' for a microtask until finally runs. Visually racy."
+      ],
+      "suggested_fix": "Declare an AGENT_DIED event on turnMachine that transitions inFlight/cancelling → idle unconditionally. Dispatch it from the same onStateChange handler that renders '[session ended]'. Ensures turn state tracks connection state without relying on the sendBtn finally block.",
+      "residual_risk": "Visual only in most cases since finally runs on the next microtask. Becomes real if sendBtn's await is sitting inside a deep chain of awaited rpcs (not currently the case)."
+    },
+    {
+      "title": "Assumption violation: doHydrate fires on hydrating entry, but nothing prevents re-entry while doHydrate is still in flight",
+      "severity": "medium",
+      "confidence": 0.68,
+      "autofix_class": "advisory",
+      "owner": "human",
+      "file": "acp-poc/web/index.html",
+      "line_hint": "1373-1434",
+      "evidence": [
+        "onStateChange subscribes to connectionActor. When state enters `hydrating`, it calls `void doHydrate()`. doHydrate is fire-and-forget; no lock protects the hydration routine itself.",
+        "Scenario: slow hydration, close during hydration, reconnect succeeds, but first hydration's awaits are still outstanding.",
+        "Step 1: First WS_OPEN → hydrating → doHydrate() starts. Issues `initialize` rpc → awaited.",
+        "Step 2: WS drops (code 1006) before initialize response arrives. Browser 'close' event rejects all pendingRpcs with 'ws closed (code=1006)'. This causes the initialize await to throw.",
+        "Step 3: The throw lands in doHydrate's catch: appendMeta('hydration failed: …', 'err'); connectionActor.send({type: 'HYDRATION_FAILED'}) → state=exited. BUT WAIT: state transition on WS_CLOSE was evaluated FIRST (synchronously inside the `close` handler, before the rejection microtask runs). connectionActor.send({type:'WS_CLOSE', code:1006}) → hydrating has `WS_CLOSE` guarded to reconnectWaiting → state=reconnectWaiting → entry decrementBudget → budget=0.",
+        "Step 4: The rejection microtask for the first doHydrate's rpc fires. `await rpc` throws. catch arm sends HYDRATION_FAILED. But we're already in reconnectWaiting, not hydrating. HYDRATION_FAILED is not declared on reconnectWaiting → silently dropped. OK, no harm done.",
+        "Step 5: After 500ms, reconnectWaiting → connecting. openWs opens a NEW ws. WS_OPEN → hydrating → doHydrate() fires AGAIN. State: the first doHydrate's second await (session/new rpc) was never reached because it already threw in the initialize await catch. But if scheduling differed — if the rejection microtask happened BEFORE state transitioned — we could have the first doHydrate still running simultaneously with the second one, with the new ws's pendingRpcs.",
+        "The danger: both doHydrate invocations race. Both will attempt `initialize + session/new + bridge/get_history`. If the bridge is idempotent on session/new it returns the same session (cached newResponse); both invocations set state.sessionId to the same value. But: both execute `hydrateFromSnapshot(snap)`, which clears state.parts, state.toolCalls, state.notes, state.order. If the second invocation finishes before the first, and THEN the first finishes, the first overwrites the second's fresh state with its potentially stale snapshot. UI shows stale history until next frame.",
+        "This race is marginal in practice because the rejection microtask runs after WS_CLOSE dispatch, but not guaranteed by any declared ordering — it's whichever handler gets scheduled first by the browser's event loop."
+      ],
+      "suggested_fix": "Guard doHydrate with an in-flight promise (let hydrationInFlight: Promise | null). Reject or await the prior promise before starting a new one. Or: add an entry action to hydrating that generation-stamps each hydration run so stale HYDRATION_DONE dispatches are ignored.",
+      "residual_risk": "Only fires if a WS flap happens during the first 1-2 seconds of page load, during the bridge_get_history await specifically. Narrow window on localhost."
+    },
+    {
+      "title": "Abuse case: REAL_PLAN_FRAME from a late-delivered stale plan frame re-arms planSynthFSM mid-turn, blocking synthesis",
+      "severity": "low",
+      "confidence": 0.65,
+      "autofix_class": "advisory",
+      "owner": "human",
+      "file": "acp-poc/bridge/src/index.ts",
+      "line_hint": "116-155",
+      "evidence": [
+        "acpEnsure's onNotification for session/update checks `update?.sessionUpdate === 'plan'` and dispatches REAL_PLAN_FRAME. The machine's planSynthFSM: awaitingSignal --REAL_PLAN_FRAME--> realPlanSeen. PROMPT_SETTLED resets it.",
+        "Scenario: agent emits plan frame LATE (after PROMPT_SETTLED but before the next turn's PROMPT_STARTED — or opencode serializes notifications loosely and a frame crosses the turn boundary).",
+        "Step 1: Turn N: agent emits session/update plan → REAL_PLAN_FRAME → planSynthFSM=realPlanSeen. tool_call_update → planSeen branch, synthesis suppressed. Correct.",
+        "Step 2: session/prompt returns stopReason=end_turn → bridge fires PROMPT_SETTLED → planSynthFSM=awaitingSignal.",
+        "Step 3: User sends next prompt. PROMPT_STARTED.",
+        "Step 4: BUT before the next turn's first tool_call_update arrives, a LATE session/update plan frame from turn N arrives on the stdio channel (because opencode buffered it or emitted it after session/prompt resolved). This frame's params.sessionId matches the active session → passes the filter at line 111. REAL_PLAN_FRAME is dispatched → planSynthFSM=realPlanSeen.",
+        "Step 5: Now the NEW turn's first tool_call_update arrives. Check `planSeen` → true. Synthesis suppressed for the entire new turn, even though the new turn may have no real plan of its own.",
+        "Impact: user sees no synthesized todowrite plan entries in the sidebar for the new turn. The bug is silent — just a missing feature instance.",
+        "Compare to old code: the same bug existed as `session.sawRealPlanThisTurn = true` survived the turn boundary if the plan frame arrived after PROMPT_SETTLED. The refactor preserved the bug rather than introduced it. But: the state machine formalizes the contract (REAL_PLAN_FRAME = seen); there's no correlate binding of 'which turn did this plan frame belong to'. If a future contributor assumes XState guarantees event ordering, this cross-turn leak is easy to miss."
+      ],
+      "suggested_fix": "Gate the REAL_PLAN_FRAME dispatch on the current turn being inFlight: `if (sessionActor.getSnapshot().matches({active: {turnFSM: 'inFlight'}}))`. Or: add a turn-id to REAL_PLAN_FRAME events and record the turn-id that planSynthFSM last saw, dropping stale ones.",
+      "residual_risk": "Depends on opencode's frame-emission timing. If notifications are strictly ordered with session/prompt replies, this never triggers."
+    },
+    {
+      "title": "Boundary walk: xstate persisted snapshot shape coupling between browser and bridge will drift silently",
+      "severity": "medium",
+      "confidence": 0.70,
+      "autofix_class": "advisory",
+      "owner": "human",
+      "file": "acp-poc/web/index.html",
+      "line_hint": "378-393",
+      "evidence": [
+        "Both advanceToolCallStatus helpers (bridge and browser) construct a PersistedSnapshot object by hand with fields `status, value, historyValue, context, children, output, error` to feed `createActor(machine, {snapshot: persisted}).start()`.",
+        "This shape is an XState v5 internal contract — not a public interface documented in xstate@5.30.0's typing of createActor's snapshot option for state machine logic. It happens to work because v5 actors accept this shape for `statusLogic` actors.",
+        "Scenario: xstate is pinned to 5.30.0 via importmap (browser CDN) AND package.json (bridge). But nothing prevents one side drifting:",
+        "Step 1: Bridge package-lock.json pins xstate to 5.30.0. Developer bumps it to 5.31.0 in a future PR.",
+        "Step 2: web/index.html importmap still points to `https://esm.sh/xstate@5.30.0`. The browser loads 5.30.0.",
+        "Step 3: If 5.31.0 changed the required persisted-snapshot shape (added a required field, renamed `historyValue` → `history`), bridge's advanceToolCallStatus throws on createActor({snapshot: persisted}). Unit tests fail.",
+        "Step 4: If the bump was in the OPPOSITE direction (browser pinned to 5.31.0, bridge to 5.30.0), the error surfaces only in the browser. No bridge test catches it.",
+        "Step 5: In the absolute worst case — the shape changes in a NON-throwing way (e.g. `historyValue: {}` is silently ignored in 5.31 and `history: {}` is the new key) — advanceToolCallStatus might produce different results on each side. A tool call that went `pending → failed → completed` would resolve to `failed` on the bridge (terminal sticky) and possibly `completed` on the browser (machine restarted as if initial). The two sides now show different tool-call status for the same history snapshot.",
+        "This isn't a bug today — version pinning on both sides eliminates the immediate drift. But the 'MIRROR: keep in sync' comments on toolCallMachine and the hand-constructed persisted snapshot magnify the coupling. The test suite only exercises the bridge side of advanceToolCallStatus; the browser side has no test."
+      ],
+      "suggested_fix": "Add a bridge-side test that snapshots a known persisted shape, rehydrates it, runs a transition, and asserts the expected value. Duplicate the test as a hand-run smoke for the browser (document in plan 003's pros/cons doc). Or: use xstate's `initialTransition(machine)` + `transition(machine, state, event)` pure helpers (requirement R5 called for this explicitly) — no actor construction, no persisted-snapshot magic.",
+      "residual_risk": "R5 in the plan file explicitly said 'pure transitions for the reducer path' — the implementation uses createActor+start+stop instead. That's an intentional drift from the plan that makes this coupling exist."
+    },
+    {
+      "title": "Boundary walk: 4×PART_ID_CHAR_CAP byte bridge/revert payloads bypass the partId cap via sessionId",
+      "severity": "low",
+      "confidence": 0.60,
+      "autofix_class": "advisory",
+      "owner": "human",
+      "file": "acp-poc/bridge/src/index.ts",
+      "line_hint": "447-492",
+      "evidence": [
+        "bridge/revert caps partId at 256 chars (PART_ID_CHAR_CAP). But sessionId comparison at line 458 does NOT cap sessionId length. A misbehaving client can send a 1MB sessionId. The comparison `p.sessionId !== snap.context.sessionId` is O(n) in string length.",
+        "Scenario: attacker/misbehaving client sends bridge/revert with sessionId = 'x'.repeat(100_000_000) many times per second.",
+        "Step 1: Each call: JSON.parse succeeds (no explicit frame-size cap on ws messages either — ws library defaults to 100MB per frame). handleWsMessage dispatches into bridge/revert branch.",
+        "Step 2: Two string comparisons per call (one in session check, one in partId truthiness). Node V8 bails to full compare when strings have same length/hash → O(n) each.",
+        "Step 3: Repeat 1000x per second → CPU saturation in the event loop, starves genuine session/prompt and ws heartbeat.",
+        "Step 4: WS_PING_INTERVAL_MS = 20s. If event loop is stalled for >20s, other connected clients will be terminated at line 306 (ws.terminate). A single misbehaving client thus takes out all other clients.",
+        "This is adversarial-layer territory (emergent bad behavior from legitimate-seeming input). The machine refactor didn't introduce it — the original bridge had the same gap — but the refactor's introduction of wider wsClients fan-out (now keyed on the machine's context rather than a single Session object) magnifies the impact: the fan-out loop stalls everyone."
+      ],
+      "suggested_fix": "Add a sessionId length cap (same 256 chars) alongside PART_ID_CHAR_CAP. Apply symmetrically in bridge/get_history and session/prompt guards.",
+      "residual_risk": "Low-value target on a localhost PoC. Flagged because the fan-out architecture now makes a single client's CPU hog a multi-client outage."
+    }
+  ],
+  "residual_risks": [
+    "XState v5's @xstate/graph is not integrated — there is no static check that every declared state has a reachable path to termination. A future contributor adding a new state without a transition out would create a dead-end; no tooling catches it at build time.",
+    "The bridge session-machine.test.ts does not assert that SESSION_NEW_REQUESTED in `active` is a no-op. The test file only verifies the double-call behavior in creatingSession. Future refactors could add a self-transition from active → creatingSession without breaking existing tests.",
+    "connectionMachine's `reconnectWaiting.after: { 500: {...} }` is an XState delayed transition. XState v5 internally uses setTimeout for `after`. If the browser tab is backgrounded during those 500ms, throttled timers may delay the reconnect by many seconds on some browsers, but the state stays `reconnectWaiting` — no user-visible indication of why the retry is slow.",
+    "There is no test coverage for agent death while a turn is in flight + a new WS client arrives between AGENT_DIED dispatch and wsClients.clear(). The root-level WS_CLIENT_ATTACHED handler would add the new client to a context that's about to be cleared by clearSession. XState resolves root handlers before state-scoped handlers when both match, but the ordering semantic for clearSession (from AGENT_DIED on active) vs attachClient (from WS_CLIENT_ATTACHED on root) in a race is not verified by any test."
+  ],
+  "testing_gaps": [
+    "No test verifies ensureSessionNew under 3+ concurrent callers with the first one failing — the documented concurrency race in finding #1.",
+    "No browser-side test exercises connectionMachine directly. The connection lifecycle is only validated by manual R1-R13 probes. The initial-connect regression (finding #2) would have been caught by a headless unit test of connectionActor state after WS_CLOSE in connecting.",
+    "tool-call-machine.test.ts does not exist. The advanceToolCallStatus helper (both sides) has no test that asserts the persisted-snapshot shape stays valid across xstate versions.",
+    "No test verifies that AGENT_DIED during creatingSession produces a clean recovery — only AGENT_DIED from active is tested.",
+    "No test verifies PROMPT_SETTLED from cancelling → idle on the browser turn machine, nor that cancel while idle is a no-op.",
+    "No test drives connectionMachine through the full reconnect budget lifecycle (ready → reconnectWaiting [budget=0] → connecting → hydrating → WS_CLOSE → exited) to prove budget=0 really does take the fallback branch."
+  ]
+}
