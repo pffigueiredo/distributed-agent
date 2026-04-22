@@ -4,101 +4,528 @@
 <meta charset="utf-8" />
 <title>ACP PoC</title>
 <style>
-  body { font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; margin: 0; padding: 12px; background: #0b0d10; color: #d6d6d6; }
-  #log { white-space: pre-wrap; padding-bottom: 60px; }
-  #log > div { margin-bottom: 8px; padding: 6px 8px; border-radius: 4px; }
-  .user   { background: #1a2436; color: #9fd1ff; }
-  .assist { background: #16201a; color: #c4e5c4; }
-  .tool   { background: #2a230f; color: #f0d084; white-space: pre-wrap; }
-  .perm   { background: #3a1e1e; color: #ffb3b3; padding: 10px; }
+  :root {
+    --bg: #0b0d10;
+    --bg-alt: #111418;
+    --text: #d6d6d6;
+    --muted: #8a8a95;
+    --user: #9fd1ff;
+    --user-bg: #1a2436;
+    --assist: #c4e5c4;
+    --assist-bg: #16201a;
+    --thought: #a7b9ff;
+    --thought-bg: #15192b;
+    --tool: #f0d084;
+    --tool-bg: #2a230f;
+    --tool-err-bg: #3a1818;
+    --tool-err: #ff9d9d;
+    --perm-bg: #3a1e1e;
+    --perm: #ffb3b3;
+    --err-bg: #3a1818;
+    --err: #ff9d9d;
+    --diff-add: #0f3a1b;
+    --diff-del: #3a1818;
+    --diff-hunk: #2a2a2a;
+    --border: #222;
+    --border-alt: #2a2d33;
+  }
+  body { font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; margin: 0; padding: 0; background: var(--bg); color: var(--text); }
+  #layout { display: grid; grid-template-columns: 1fr 320px; min-height: 100vh; }
+  #main { padding: 12px 12px 80px; }
+  #sidebar { border-left: 1px solid var(--border); background: var(--bg-alt); padding: 12px; }
+
+  #exited-banner { display: none; background: #4a1414; color: #ffd0d0; padding: 10px 14px; text-align: center; border-bottom: 1px solid #6a1a1a; position: sticky; top: 0; z-index: 10; }
+  #exited-banner.visible { display: block; }
+  #exited-banner button { margin-left: 10px; background: #b64242; border-color: #d66; color: white; }
+
+  #log > div { margin-bottom: 8px; padding: 6px 8px; border-radius: 4px; white-space: pre-wrap; word-break: break-word; position: relative; }
+  .part-user    { background: var(--user-bg); color: var(--user); }
+  .part-assist  { background: var(--assist-bg); color: var(--assist); }
+  .part-thought { background: var(--thought-bg); color: var(--thought); font-style: italic; }
+  .tool   { background: var(--tool-bg); color: var(--tool); }
+  .tool.failed { background: var(--tool-err-bg); color: var(--tool-err); }
+  .tool .tool-title { font-weight: bold; }
+  .tool .tool-sub { color: var(--muted); margin-left: 6px; font-weight: normal; }
+  .tool .tool-error { margin-top: 4px; color: var(--tool-err); }
+  .perm   { background: var(--perm-bg); color: var(--perm); padding: 10px; }
   .perm button { margin-right: 6px; margin-top: 6px; }
-  .meta   { background: #1f1f22; color: #8a8a95; font-size: 11px; }
-  .err    { background: #3a1818; color: #ff9d9d; }
-  #prompt-row { position: fixed; bottom: 0; left: 0; right: 0; padding: 8px; background: #111418; border-top: 1px solid #222; display: flex; gap: 6px; }
-  #prompt { flex: 1; padding: 6px; background: #1a1d22; color: #e6e6e6; border: 1px solid #2a2d33; border-radius: 3px; font: inherit; }
+  .meta   { background: #1f1f22; color: var(--muted); font-size: 11px; }
+  .err    { background: var(--err-bg); color: var(--err); }
+  .removed-note { color: var(--muted); font-style: italic; font-size: 11px; margin-top: 4px; }
+  .reverted { opacity: 0.35; text-decoration: line-through; }
+
+  .edit-btn {
+    position: absolute;
+    top: 4px; right: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    background: transparent;
+    border: 1px solid var(--border-alt);
+    color: var(--muted);
+    border-radius: 3px;
+    cursor: pointer;
+    display: none;
+  }
+  .part-user:hover .edit-btn { display: inline-block; }
+  .edit-btn:hover { color: var(--text); border-color: #556; }
+
+  pre.diff {
+    background: #0d1014;
+    padding: 6px;
+    margin: 6px 0 0;
+    border-radius: 3px;
+    overflow-x: auto;
+    font: inherit;
+    white-space: pre;
+  }
+  pre.diff .diff-add  { display: block; background: var(--diff-add); }
+  pre.diff .diff-del  { display: block; background: var(--diff-del); }
+  pre.diff .diff-hunk { display: block; background: var(--diff-hunk); color: var(--muted); }
+  pre.plain {
+    background: #0d1014;
+    padding: 6px;
+    margin: 6px 0 0;
+    border-radius: 3px;
+    overflow-x: auto;
+    font: inherit;
+    white-space: pre-wrap;
+    color: var(--muted);
+  }
+
+  #sidebar h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 0 0 6px; }
+  #plan-panel { margin-bottom: 18px; }
+  #plan-title { font-size: 13px; margin-bottom: 6px; color: var(--text); display: flex; align-items: center; gap: 6px; }
+  #plan-title .streaming-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--tool); animation: pulse 1s infinite alternate; }
+  @keyframes pulse { from { opacity: 0.3; } to { opacity: 1; } }
+  .plan-entry { padding: 4px 0; border-bottom: 1px dashed #242424; display: flex; align-items: flex-start; gap: 6px; }
+  .plan-entry:last-child { border-bottom: none; }
+  .plan-entry .status-icon { flex: 0 0 14px; }
+  .plan-entry.pending     .status-icon::before { content: "○"; color: var(--muted); }
+  .plan-entry.in_progress .status-icon::before { content: "◐"; color: var(--tool); }
+  .plan-entry.completed   .status-icon::before { content: "✓"; color: var(--assist); }
+  .plan-entry.failed      .status-icon::before { content: "✗"; color: var(--err); }
+  .plan-entry .entry-text { flex: 1; }
+  .plan-entry .entry-error { color: var(--err); font-size: 11px; margin-top: 2px; }
+  .plan-empty { color: var(--muted); font-style: italic; }
+
+  #prompt-row {
+    position: fixed; bottom: 0; left: 0; right: 320px;
+    padding: 8px; background: var(--bg-alt); border-top: 1px solid var(--border);
+    display: flex; gap: 6px; align-items: center;
+  }
+
+  .status-pill {
+    display: inline-block;
+    padding: 6px 10px;
+    margin: 4px 0 8px;
+    border-radius: 4px;
+    font-style: italic;
+    color: var(--thought);
+    background: linear-gradient(
+      90deg,
+      var(--thought-bg) 0%,
+      #232a4a 50%,
+      var(--thought-bg) 100%
+    );
+    background-size: 200% 100%;
+    animation: shimmer 1.6s linear infinite;
+  }
+  .status-pill.acting { color: var(--tool); background: linear-gradient(90deg, var(--tool-bg) 0%, #3a2f14 50%, var(--tool-bg) 100%); background-size: 200% 100%; }
+  .status-pill::before { content: "● "; opacity: 0.6; }
+  @keyframes shimmer {
+    0%   { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+  #prompt { flex: 1; padding: 6px; background: #1a1d22; color: #e6e6e6; border: 1px solid var(--border-alt); border-radius: 3px; font: inherit; }
   button { padding: 6px 10px; background: #2a2d33; color: #e6e6e6; border: 1px solid #3a3d43; border-radius: 3px; cursor: pointer; font: inherit; }
   button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+  #debug-drawer {
+    position: fixed; left: 0; right: 320px; bottom: 44px;
+    max-height: 45vh; overflow-y: auto;
+    background: #0d1014; border-top: 1px solid var(--border);
+    font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace;
+    z-index: 5;
+    display: none;
+  }
+  #debug-drawer.open { display: block; }
+  #debug-header {
+    position: sticky; top: 0; z-index: 1;
+    background: #161a20; border-bottom: 1px solid var(--border);
+    padding: 4px 8px; display: flex; gap: 8px; align-items: center;
+    color: var(--muted);
+  }
+  #debug-header .spacer { flex: 1; }
+  #debug-header button { padding: 2px 8px; font-size: 11px; }
+  #debug-entries { padding: 0; }
+  .debug-entry {
+    padding: 2px 8px; border-bottom: 1px solid #161a1e;
+    cursor: pointer; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .debug-entry:hover { background: #14181e; }
+  .debug-entry .ts    { color: var(--muted); margin-right: 6px; }
+  .debug-entry .dir   { display: inline-block; width: 14px; font-weight: bold; }
+  .debug-entry.out .dir { color: var(--user); }
+  .debug-entry.in  .dir { color: var(--assist); }
+  .debug-entry.err .dir { color: var(--err); }
+  .debug-entry .label { color: var(--text); margin-right: 8px; }
+  .debug-entry .preview { color: var(--muted); }
+  .debug-entry.expanded { white-space: pre-wrap; word-break: break-all; }
+  .debug-entry.expanded .preview { display: block; margin-top: 2px; color: #cfd3da; }
 </style>
 </head>
 <body>
-<div id="log"></div>
+
+<div id="exited-banner">
+  <span>Agent subprocess ended — reload to reconnect.</span>
+  <button id="reload-btn">Reload</button>
+</div>
+
+<div id="layout">
+  <div id="main">
+    <div id="log"></div>
+  </div>
+  <aside id="sidebar">
+    <div id="plan-panel">
+      <h3>Plan</h3>
+      <div id="plan-title"></div>
+      <div id="plan-entries"><div class="plan-empty">No plan yet.</div></div>
+    </div>
+    <div id="requirements-panel">
+      <h3>UI requirements exercised</h3>
+      <div style="font-size: 11px; color: var(--muted); line-height: 1.5;">
+        text streaming · tool pills · <strong>failed</strong> state ·
+        permission prompts · reconnect hydration · plan ·
+        diff rendering · revert · cancel · thinking/acting ·
+        exited banner
+      </div>
+    </div>
+  </aside>
+</div>
+
+<div id="debug-drawer">
+  <div id="debug-header">
+    <span>Debug — browser ↔ bridge frames</span>
+    <span class="spacer"></span>
+    <label style="font-size: 11px;"><input type="checkbox" id="debug-autoscroll" checked /> follow</label>
+    <button id="debug-clear">Clear</button>
+  </div>
+  <div id="debug-entries"></div>
+</div>
+
 <div id="prompt-row">
+  <button id="debug-toggle">Debug</button>
   <input id="prompt" placeholder="Ask the agent…" autofocus />
   <button id="send">Send</button>
   <button id="cancel" disabled>Cancel</button>
 </div>
 
 <script>
+"use strict";
+
+// ---------- State ----------
+const state = {
+  sessionId: null,
+  parts: new Map(),          // partId → { id, kind, text, reverted }
+  toolCalls: new Map(),      // toolCallId → { id, title, status, content, error, reverted }
+  plan: null,                // { title, entries: [{title, status, error}], isStreaming }
+  pendingPermissions: new Map(), // id → { id, params, domElement? }
+  notes: new Map(),          // noteId → { id, text } — revert divergence lines
+  order: [],                 // [{ kind: "part"|"tool"|"note", id }]
+  agentExited: false,
+  turnInFlight: false,
+  streamingThoughtActive: false,
+};
+
+// ---------- DOM refs ----------
 const logEl = document.getElementById("log");
 const promptEl = document.getElementById("prompt");
 const sendBtn = document.getElementById("send");
 const cancelBtn = document.getElementById("cancel");
+const banner = document.getElementById("exited-banner");
+const reloadBtn = document.getElementById("reload-btn");
+const planTitleEl = document.getElementById("plan-title");
+const debugDrawer = document.getElementById("debug-drawer");
+const debugEntriesEl = document.getElementById("debug-entries");
+const debugToggle = document.getElementById("debug-toggle");
+const debugClear = document.getElementById("debug-clear");
+const debugAutoscroll = document.getElementById("debug-autoscroll");
+const planEntriesEl = document.getElementById("plan-entries");
 
-let sessionId = null;
-let currentAssistDiv = null;          // active assistant message div being streamed into
-const toolDivs = new Map();           // toolCallId → div for in-place updates
+reloadBtn.addEventListener("click", () => window.location.reload());
 
-function appendLog(cls, content) {
-  const d = document.createElement("div");
-  d.className = cls;
-  d.textContent = content;
-  logEl.appendChild(d);
-  window.scrollTo(0, document.body.scrollHeight);
-  return d;
+// ---------- Rendering ----------
+// Autoscroll only when the user is already near the bottom — if they've
+// scrolled up to re-read something mid-turn, yanking them back down would
+// be worse than letting new text flow off-screen.
+const AUTOSCROLL_THRESHOLD_PX = 80;
+function isNearBottom() {
+  const dist = document.documentElement.scrollHeight
+    - window.scrollY
+    - window.innerHeight;
+  return dist <= AUTOSCROLL_THRESHOLD_PX;
 }
 
-function appendAssistChunk(text) {
-  if (!currentAssistDiv) currentAssistDiv = appendLog("assist", "");
-  currentAssistDiv.textContent += text;
-  window.scrollTo(0, document.body.scrollHeight);
+function render() {
+  const shouldStick = isNearBottom();
+  renderBanner();
+  renderParts();
+  // Permission prompts live outside state.order; renderParts' trim loop
+  // would otherwise strip them. Re-attach any whose DOM node was detached.
+  for (const p of state.pendingPermissions.values()) {
+    if (p.domElement && !p.domElement.isConnected) {
+      logEl.appendChild(p.domElement);
+    }
+  }
+  renderPlan();
+  renderStatusPill();
+  renderControls();
+  if (shouldStick) {
+    window.scrollTo(0, document.documentElement.scrollHeight);
+  }
 }
 
-async function rpc(body) {
-  const res = await fetch("/rpc", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (res.status === 204) return null;
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
-  return json;
+function renderBanner() {
+  banner.classList.toggle("visible", state.agentExited);
 }
 
-async function init() {
-  appendLog("meta", "initialize…");
-  await rpc({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "initialize",
-    params: {
-      protocolVersion: 1,
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-      },
-    },
-  });
-  appendLog("meta", "session/new…");
-  const sess = await rpc({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "session/new",
-    params: {},
-  });
-  sessionId = sess.sessionId;
-  appendLog("meta", `sessionId=${sessionId}`);
+// Inline status pill — rendered as the trailing child of #log so it sits
+// directly under the most recent message/tool. Kept outside state.order so
+// the renderParts reconciler doesn't trim it, then re-attached here (mirrors
+// the pattern used for pending permission prompts).
+let statusPillEl = null;
+function renderStatusPill() {
+  const activeTool = [...state.toolCalls.values()].find(
+    (c) => !c.reverted && (c.status === "pending" || c.status === "in_progress"),
+  );
 
-  const es = new EventSource(`/events?sessionId=${encodeURIComponent(sessionId)}`);
-  es.onmessage = (ev) => handleFrame(JSON.parse(ev.data));
-  es.onerror = () => appendLog("err", "[SSE disconnected — reload the page to reconnect]");
+  const agentMsgId = activePartByKind.agent_message;
+  const agentMsg = agentMsgId ? state.parts.get(agentMsgId) : null;
+  const isWriting = !!agentMsg && agentMsg.text.length > 0;
+
+  const shouldShow = state.turnInFlight && !state.agentExited;
+
+  if (!shouldShow) {
+    if (statusPillEl && statusPillEl.isConnected) statusPillEl.remove();
+    return;
+  }
+
+  if (!statusPillEl) {
+    statusPillEl = document.createElement("div");
+    statusPillEl.className = "status-pill";
+  }
+
+  let label;
+  let acting = false;
+  if (activeTool) {
+    label = `Running ${activeTool.title ?? activeTool.toolCallId}…`;
+    acting = true;
+  } else if (isWriting) {
+    label = "Writing response…";
+  } else {
+    label = "Thinking…";
+  }
+
+  statusPillEl.textContent = label;
+  statusPillEl.classList.toggle("acting", acting);
+
+  if (!statusPillEl.isConnected || logEl.lastChild !== statusPillEl) {
+    logEl.appendChild(statusPillEl);
+  }
 }
 
-function handleFrame(frame) {
-  // Agent-initiated request: method + id
+function renderControls() {
+  sendBtn.disabled = state.agentExited || state.turnInFlight;
+  cancelBtn.disabled = state.agentExited || !state.turnInFlight;
+}
+
+function renderParts() {
+  // Compute the desired set of child nodes, keyed on kind/id. We reconcile by
+  // walking state.order and either creating a node for new ids, updating the
+  // node for existing ids, or leaving it unchanged. Then we trim orphans.
+  const seen = new Set();
+  let i = 0;
+  for (const entry of state.order) {
+    const key = `${entry.kind}:${entry.id}`;
+    seen.add(key);
+    let node = logEl.children[i];
+    const expected = makeOrUpdateNode(entry, node);
+    if (node !== expected) {
+      if (node) logEl.insertBefore(expected, node);
+      else logEl.appendChild(expected);
+    }
+    i++;
+  }
+  // Remove stale trailing nodes.
+  while (logEl.children.length > i) {
+    logEl.removeChild(logEl.lastChild);
+  }
+}
+
+function makeOrUpdateNode(entry, existing) {
+  if (entry.kind === "part") {
+    const part = state.parts.get(entry.id);
+    if (!part) return existing ?? document.createElement("div");
+    const node = existing && existing.dataset.partId === part.id
+      ? existing
+      : document.createElement("div");
+    node.dataset.partId = part.id;
+    const cls = part.kind === "agent_message"
+      ? "part-assist"
+      : part.kind === "agent_thought"
+        ? "part-thought"
+        : "part-user";
+    node.className = cls + (part.reverted ? " reverted" : "");
+    // Replace content: text + optional edit button for user parts. Agent
+    // parts render the typewriter-revealed prefix (displayText); user parts
+    // show full text immediately.
+    const displayed = (part.kind === "agent_message" || part.kind === "agent_thought")
+      ? (part.displayText ?? part.text)
+      : part.text;
+    node.textContent = displayed;
+    if (part.kind === "user_message" && !part.reverted) {
+      const btn = document.createElement("button");
+      btn.className = "edit-btn";
+      btn.textContent = "Edit";
+      btn.title = "Revert this message and everything after (agent transcript will diverge)";
+      btn.addEventListener("click", () => revertFromPart(part.id, part.text));
+      node.appendChild(btn);
+    }
+    return node;
+  }
+  if (entry.kind === "note") {
+    const note = state.notes.get(entry.id);
+    if (!note) return existing ?? document.createElement("div");
+    const node = existing && existing.dataset.noteId === note.id
+      ? existing
+      : document.createElement("div");
+    node.dataset.noteId = note.id;
+    node.className = "removed-note";
+    node.textContent = note.text;
+    return node;
+  }
+  // Tool call
+  const tc = state.toolCalls.get(entry.id);
+  if (!tc) return existing ?? document.createElement("div");
+  const node = existing && existing.dataset.toolCallId === tc.toolCallId
+    ? existing
+    : document.createElement("div");
+  node.dataset.toolCallId = tc.toolCallId;
+  let cls = "tool";
+  if (tc.status === "failed") cls += " failed";
+  if (tc.reverted) cls += " reverted";
+  node.className = cls;
+  // Replace children deterministically.
+  node.innerHTML = "";
+  const header = document.createElement("div");
+  const titleSpan = document.createElement("span");
+  titleSpan.className = "tool-title";
+  titleSpan.textContent = "[tool] " + (tc.title ?? tc.toolCallId);
+  const subSpan = document.createElement("span");
+  subSpan.className = "tool-sub";
+  subSpan.textContent = `(${tc.status})`;
+  header.appendChild(titleSpan);
+  header.appendChild(subSpan);
+  node.appendChild(header);
+  if (tc.error) {
+    const err = document.createElement("div");
+    err.className = "tool-error";
+    err.textContent = tc.error;
+    node.appendChild(err);
+  }
+  // Render content blocks — diff-aware when appropriate.
+  if (Array.isArray(tc.content)) {
+    for (const item of tc.content) {
+      if (item?.type === "text" && typeof item.text === "string") {
+        node.appendChild(renderTextBlock(item.text));
+      }
+    }
+  }
+  return node;
+}
+
+function renderTextBlock(text) {
+  if (looksLikeUnifiedDiff(text)) {
+    const pre = document.createElement("pre");
+    pre.className = "diff";
+    for (const line of text.split("\n")) {
+      const span = document.createElement("span");
+      if (line.startsWith("+") && !line.startsWith("+++")) {
+        span.className = "diff-add";
+      } else if (line.startsWith("-") && !line.startsWith("---")) {
+        span.className = "diff-del";
+      } else if (line.startsWith("@@")) {
+        span.className = "diff-hunk";
+      }
+      span.textContent = line + "\n";
+      pre.appendChild(span);
+    }
+    return pre;
+  }
+  const pre = document.createElement("pre");
+  pre.className = "plain";
+  pre.textContent = text;
+  return pre;
+}
+
+// Conservative: require a diff-shaped header on one of the first non-blank
+// lines. Prevents arbitrary tool output containing stray '+' or '-' lines
+// from being mis-rendered as a diff.
+function looksLikeUnifiedDiff(text) {
+  if (!text) return false;
+  const headerRe = /^(?:---|\+\+\+|diff --git|@@)/;
+  const lines = text.split("\n");
+  for (let j = 0; j < Math.min(lines.length, 5); j++) {
+    const l = lines[j].trim();
+    if (!l) continue;
+    if (headerRe.test(l)) return true;
+  }
+  return false;
+}
+
+function renderPlan() {
+  if (!state.plan) {
+    planTitleEl.innerHTML = "";
+    planEntriesEl.innerHTML = '<div class="plan-empty">No plan yet.</div>';
+    return;
+  }
+  planTitleEl.innerHTML = "";
+  if (state.plan.isStreaming) {
+    const dot = document.createElement("span");
+    dot.className = "streaming-dot";
+    planTitleEl.appendChild(dot);
+  }
+  const titleSpan = document.createElement("span");
+  titleSpan.textContent = state.plan.title ?? "Plan";
+  planTitleEl.appendChild(titleSpan);
+
+  planEntriesEl.innerHTML = "";
+  for (const entry of state.plan.entries) {
+    const row = document.createElement("div");
+    row.className = "plan-entry " + entry.status;
+    const icon = document.createElement("span");
+    icon.className = "status-icon";
+    const txt = document.createElement("div");
+    txt.className = "entry-text";
+    txt.textContent = entry.title;
+    row.appendChild(icon);
+    row.appendChild(txt);
+    if (entry.error) {
+      const err = document.createElement("div");
+      err.className = "entry-error";
+      err.textContent = entry.error;
+      txt.appendChild(err);
+    }
+    planEntriesEl.appendChild(row);
+  }
+}
+
+// ---------- Reducer ----------
+function applyFrame(frame) {
   if (frame.method && frame.id !== undefined) {
     if (frame.method === "session/request_permission") {
-      renderPermissionPrompt(frame.id, frame.params);
+      addPendingPermission(frame.id, frame.params);
       return;
     }
     // Unhandled agent-initiated method — reply with error so agent doesn't hang.
@@ -109,70 +536,248 @@ function handleFrame(frame) {
     }).catch(() => {});
     return;
   }
-
-  // Notification: method, no id
   if (frame.method && frame.id === undefined) {
-    if (frame.method === "session/update") handleSessionUpdate(frame.params);
-    else if (frame.method === "bridge/agent_died") {
-      appendLog("err", `[bridge] agent subprocess died — reload to recover`);
-      sendBtn.disabled = true;
-      cancelBtn.disabled = true;
-    } else {
-      appendLog("meta", `unhandled notification: ${frame.method}`);
+    if (frame.method === "session/update") {
+      applySessionUpdate(frame.params);
+    } else if (frame.method === "bridge/agent_died") {
+      state.agentExited = true;
     }
     return;
   }
 }
 
-function handleSessionUpdate(params) {
-  // ACP session/update params: { sessionId, update: { sessionUpdate, ... } }
-  const update = params.update || params; // be lenient with shape
+function applySessionUpdate(params) {
+  const update = params?.update ?? params;
+  if (!update || typeof update !== "object") return;
   const kind = update.sessionUpdate;
 
-  if (kind === "agent_message_chunk") {
-    const text = update.content?.text ?? "";
-    appendAssistChunk(text);
+  if (kind === "user_message_chunk") {
+    // Opencode echoes the prompt back as user_message_chunk frames. The
+    // browser already rendered the user message via the optimistic insert
+    // in sendBtn, with the same `syn_user_message_N` id the bridge mints.
+    // Applying the echo would either duplicate the message as a second
+    // block or leak across turns if activePartByKind isn't perfectly
+    // reset. Dropping the echo is simpler and correct.
+    return;
+  }
+
+  if (kind === "agent_message_chunk" ||
+      kind === "agent_thought_chunk") {
+    applyMessageChunk(kind, update);
     return;
   }
   if (kind === "tool_call") {
-    const id = update.toolCallId;
-    const label = `[tool] ${update.title || update.rawInput?.tool || "tool_call"} (${update.status || "pending"})`;
-    const d = appendLog("tool", label);
-    if (id) toolDivs.set(id, d);
+    applyToolCall(update);
     return;
   }
   if (kind === "tool_call_update") {
-    const id = update.toolCallId;
-    const d = id ? toolDivs.get(id) : null;
-    const label = `[tool] ${id} → ${update.status}${update.rawOutput ? "\n" + JSON.stringify(update.rawOutput).slice(0, 300) : ""}`;
-    if (d) d.textContent = label;
-    else appendLog("tool", label);
+    applyToolCallUpdate(update);
     return;
   }
-  if (kind === "user_message_chunk") return; // server echoes; we already rendered
   if (kind === "plan") {
-    appendLog("meta", `[plan] ${JSON.stringify(update.entries || update).slice(0, 400)}`);
+    applyPlan(update);
     return;
   }
-  // Fallback: log the raw update kind.
-  appendLog("meta", `session/update: ${kind} ${JSON.stringify(update).slice(0, 200)}`);
+  if (kind === "x_part_removed") {
+    applyPartRemoved(update);
+    return;
+  }
 }
 
-function renderPermissionPrompt(id, params) {
+// Track per-kind active streaming part id so successive deltas accumulate
+// into the same node until a new turn or tool call resets them.
+const activePartByKind = { agent_message: null, agent_thought: null, user_message: null };
+let synPartCounter = 0;
+
+// Typewriter reveal: opencode emits ~500-char chunks, so raw rendering jumps
+// in big blocks. During an active turn we hold chunks in part.text (truth)
+// and drain to part.displayText at TYPEWRITER_CHARS_PER_FRAME via rAF so the
+// UI reveals smoothly. Outside an active turn (hydration, reconnect) we
+// display the truth immediately.
+const TYPEWRITER_CHARS_PER_FRAME = 25;
+let typewriterRafId = null;
+
+function scheduleTypewriter() {
+  if (typewriterRafId !== null) return;
+  typewriterRafId = requestAnimationFrame(drainTypewriter);
+}
+
+function drainTypewriter() {
+  typewriterRafId = null;
+  let moved = false;
+  let stillPending = false;
+  for (const part of state.parts.values()) {
+    if (part.kind !== "agent_message" && part.kind !== "agent_thought") continue;
+    const pending = part.text.length - part.displayText.length;
+    if (pending <= 0) continue;
+    const take = Math.min(pending, TYPEWRITER_CHARS_PER_FRAME);
+    part.displayText = part.text.slice(0, part.displayText.length + take);
+    moved = true;
+    if (part.displayText.length < part.text.length) stillPending = true;
+  }
+  if (moved) render();
+  if (stillPending) scheduleTypewriter();
+}
+
+function flushTypewriter() {
+  if (typewriterRafId !== null) {
+    cancelAnimationFrame(typewriterRafId);
+    typewriterRafId = null;
+  }
+  let moved = false;
+  for (const part of state.parts.values()) {
+    if (part.displayText !== undefined && part.displayText !== part.text) {
+      part.displayText = part.text;
+      moved = true;
+    }
+  }
+  if (moved) render();
+}
+
+function applyMessageChunk(kind, update) {
+  const partKind = kind === "agent_message_chunk"
+    ? "agent_message"
+    : kind === "agent_thought_chunk"
+      ? "agent_thought"
+      : "user_message";
+  const text = update?.content?.text ?? "";
+  const emittedId = update.partId ?? update.id ?? null;
+  let partId = emittedId ?? activePartByKind[partKind];
+  if (!partId) {
+    synPartCounter += 1;
+    partId = `syn_${partKind}_${synPartCounter}`;
+    activePartByKind[partKind] = partId;
+  }
+  let part = state.parts.get(partId);
+  if (!part) {
+    part = { id: partId, kind: partKind, text: "", displayText: "", reverted: false };
+    state.parts.set(partId, part);
+    state.order.push({ kind: "part", id: partId });
+  }
+  part.text += text;
+  if (state.turnInFlight && (partKind === "agent_message" || partKind === "agent_thought")) {
+    scheduleTypewriter();
+  } else {
+    part.displayText = part.text;
+  }
+  activePartByKind[partKind] = partId;
+  if (partKind === "agent_thought") state.streamingThoughtActive = true;
+  if (partKind === "agent_message") state.streamingThoughtActive = false;
+}
+
+function applyToolCall(update) {
+  const id = update.toolCallId;
+  if (!id) return;
+  // A fresh tool call ends the current thought run.
+  activePartByKind.agent_thought = null;
+  state.streamingThoughtActive = false;
+  const tc = {
+    toolCallId: id,
+    title: update.title ?? (update.rawInput && update.rawInput.tool) ?? null,
+    status: update.status ?? "pending",
+    content: Array.isArray(update.content) ? update.content : [],
+    rawInput: update.rawInput ?? null,
+    error: null,
+    reverted: false,
+  };
+  state.toolCalls.set(id, tc);
+  state.order.push({ kind: "tool", id });
+}
+
+function applyToolCallUpdate(update) {
+  const id = update.toolCallId;
+  if (!id) return;
+  const tc = state.toolCalls.get(id);
+  if (!tc) return;
+  // Terminal states are sticky — a late "completed" must not overwrite an
+  // earlier "failed". Mirrors the bridge reducer.
+  const alreadyTerminal = tc.status === "failed" || tc.status === "completed";
+  if (alreadyTerminal) return;
+  if (update.status) tc.status = update.status;
+  if (Array.isArray(update.content)) tc.content = update.content;
+  if (tc.status === "failed") {
+    const firstText = Array.isArray(update.content)
+      ? (update.content.find((c) => c && c.type === "text" && typeof c.text === "string"))
+      : null;
+    tc.error = firstText?.text ?? "(tool call failed)";
+  }
+}
+
+function applyPlan(update) {
+  if (!update || !Array.isArray(update.entries)) return;
+  const entries = update.entries.map((e) => ({
+    title: String(e.title ?? e.content ?? e.name ?? "(untitled)"),
+    status: ["pending", "in_progress", "completed", "failed"].includes(e.status)
+      ? e.status
+      : "pending",
+    error: typeof e.error === "string" ? e.error : null,
+  }));
+  state.plan = {
+    title: typeof update.title === "string" ? update.title : (state.plan?.title ?? "Plan"),
+    entries,
+    isStreaming: !!update.isStreaming,
+  };
+}
+
+let noteCounter = 0;
+
+function applyPartRemoved(update) {
+  const partId = update.partId;
+  if (!partId) return;
+  // Walk order forward from the target and remove any entry at or after it.
+  const idx = state.order.findIndex(
+    (e) => e.kind === "part" && e.id === partId,
+  );
+  if (idx === -1) {
+    const part = state.parts.get(partId);
+    if (part) part.reverted = true;
+    return;
+  }
+  const toRemove = state.order.slice(idx);
+  state.order = state.order.slice(0, idx);
+  for (const entry of toRemove) {
+    if (entry.kind === "part") {
+      const p = state.parts.get(entry.id);
+      if (p) {
+        p.reverted = true;
+        state.parts.delete(entry.id);
+      }
+    } else {
+      state.toolCalls.delete(entry.id);
+    }
+  }
+  // Add a visible divergence note through the reconciler (state.notes + order),
+  // not as a direct DOM append — the next render() would otherwise trim it.
+  noteCounter += 1;
+  const noteId = `note_${noteCounter}`;
+  state.notes.set(noteId, {
+    id: noteId,
+    text: `↳ removed message ${partId} (agent transcript will diverge)`,
+  });
+  state.order.push({ kind: "note", id: noteId });
+}
+
+// ---------- Permissions ----------
+function addPendingPermission(id, params) {
+  if (state.pendingPermissions.has(id)) {
+    // Already rendered; skip duplicate from reconnect replay.
+    return;
+  }
   const d = document.createElement("div");
   d.className = "perm";
-  const title = params.toolCall?.title || params.title || "Permission required";
+  d.dataset.permId = String(id);
+  const title = params?.toolCall?.title ?? params?.title ?? "Permission required";
   const label = document.createElement("div");
   label.textContent = `[permission] ${title}`;
   d.appendChild(label);
 
-  const options = params.options || [
+  const options = params?.options ?? [
     { optionId: "allow_once", name: "Allow" },
     { optionId: "reject_once", name: "Reject" },
   ];
   for (const opt of options) {
     const btn = document.createElement("button");
-    btn.textContent = opt.name || opt.optionId;
+    btn.textContent = opt.name ?? opt.optionId;
     btn.addEventListener("click", async () => {
       d.querySelectorAll("button").forEach((b) => (b.disabled = true));
       try {
@@ -182,55 +787,357 @@ function renderPermissionPrompt(id, params) {
           result: { outcome: { outcome: "selected", optionId: opt.optionId } },
         });
         label.textContent = `[permission] ${title} → ${opt.optionId}`;
+        state.pendingPermissions.delete(id);
       } catch (err) {
-        appendLog("err", `permission reply failed: ${err.message}`);
+        appendMeta(`permission reply failed: ${err.message}`, "err");
       }
     });
     d.appendChild(btn);
   }
   logEl.appendChild(d);
+  state.pendingPermissions.set(id, { id, params, domElement: d });
   window.scrollTo(0, document.body.scrollHeight);
 }
 
+// ---------- Hydration ----------
+function hydrateFromSnapshot(snap) {
+  // Reset state, then seed from the snapshot. The snapshot is the bridge
+  // reducer's already-reduced output; we rehydrate state.parts / toolCalls /
+  // notes and then walk the bridge's insertionOrder so the render order
+  // matches what the user would have seen if they'd never reloaded.
+  state.parts.clear();
+  state.toolCalls.clear();
+  state.notes.clear();
+  state.order = [];
+  state.pendingPermissions.clear();
+
+  for (const p of snap.parts ?? []) {
+    state.parts.set(p.id, {
+      id: p.id,
+      kind: p.kind,
+      text: p.text,
+      reverted: false,
+    });
+  }
+  for (const tc of snap.toolCalls ?? []) {
+    state.toolCalls.set(tc.toolCallId, {
+      toolCallId: tc.toolCallId,
+      title: tc.title,
+      status: tc.status,
+      content: tc.content ?? [],
+      rawInput: tc.rawInput ?? null,
+      error: tc.error ?? null,
+      reverted: false,
+    });
+  }
+  // Walk the bridge's insertionOrder to reconstruct interleaved render order.
+  // Falls back to parts-then-tools if the bridge is older and didn't send one.
+  if (Array.isArray(snap.insertionOrder) && snap.insertionOrder.length > 0) {
+    for (const entry of snap.insertionOrder) {
+      if (entry.kind === "part" && state.parts.has(entry.id)) {
+        state.order.push({ kind: "part", id: entry.id });
+      } else if (entry.kind === "tool" && state.toolCalls.has(entry.id)) {
+        state.order.push({ kind: "tool", id: entry.id });
+      }
+    }
+  } else {
+    for (const p of state.parts.values()) state.order.push({ kind: "part", id: p.id });
+    for (const tc of state.toolCalls.values()) state.order.push({ kind: "tool", id: tc.toolCallId });
+  }
+
+  // Bump local synthetic counter past whatever the bridge already minted so
+  // post-hydration new deltas never collide with pre-reload ids.
+  if (typeof snap.syntheticPartCounter === "number") {
+    synPartCounter = Math.max(synPartCounter, snap.syntheticPartCounter);
+  }
+
+  // Restore active-streaming tracker per kind: the most recent part of each
+  // kind is the one the next delta (if id-less) should continue into. This
+  // prevents a mid-turn reload from splitting a streaming message into two.
+  activePartByKind.agent_message = null;
+  activePartByKind.agent_thought = null;
+  activePartByKind.user_message = null;
+  for (const entry of state.order) {
+    if (entry.kind !== "part") continue;
+    const p = state.parts.get(entry.id);
+    if (p) activePartByKind[p.kind] = p.id;
+  }
+
+  state.plan = snap.plan ?? null;
+  for (const pr of snap.pendingPermissions ?? []) {
+    addPendingPermission(pr.id, pr.params);
+  }
+}
+
+// ---------- Debug drawer ----------
+const DEBUG_MAX = 200;
+const debugLog = [];
+const pageLoadedAt = Date.now();
+
+function fmtTs(t) {
+  const ms = t - pageLoadedAt;
+  const s = Math.floor(ms / 1000);
+  const rem = String(ms % 1000).padStart(3, "0");
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}.${rem}`;
+}
+
+function labelFor(payload) {
+  if (!payload || typeof payload !== "object") return "(raw)";
+  if (typeof payload.method === "string") {
+    if (payload.method === "session/update") {
+      const kind = payload.params?.update?.sessionUpdate;
+      return kind ? `session/update · ${kind}` : "session/update";
+    }
+    return payload.method + (payload.id !== undefined ? ` (id=${payload.id})` : "");
+  }
+  if ("result" in payload) return `response (id=${payload.id})`;
+  if ("error" in payload) return `error (id=${payload.id})`;
+  return "(raw)";
+}
+
+function logDebug(direction, payload, extra = null) {
+  const entry = {
+    t: Date.now(),
+    direction,
+    label: labelFor(payload),
+    payload,
+    extra,
+  };
+  debugLog.push(entry);
+  if (debugLog.length > DEBUG_MAX) debugLog.shift();
+  renderDebugEntry(entry);
+}
+
+function renderDebugEntry(entry) {
+  const row = document.createElement("div");
+  row.className = `debug-entry ${entry.direction}`;
+  const ts = document.createElement("span");
+  ts.className = "ts";
+  ts.textContent = fmtTs(entry.t);
+  const dir = document.createElement("span");
+  dir.className = "dir";
+  dir.textContent = entry.direction === "out" ? "→" : entry.direction === "in" ? "←" : "!";
+  const label = document.createElement("span");
+  label.className = "label";
+  label.textContent = entry.label;
+  const preview = document.createElement("span");
+  preview.className = "preview";
+  const body = entry.extra ?? entry.payload;
+  const json = JSON.stringify(body);
+  preview.textContent = json.length > 200 ? json.slice(0, 200) + "…" : json;
+  row.appendChild(ts);
+  row.appendChild(dir);
+  row.appendChild(label);
+  row.appendChild(preview);
+  row.addEventListener("click", () => {
+    row.classList.toggle("expanded");
+    if (row.classList.contains("expanded")) {
+      preview.textContent = JSON.stringify(body, null, 2);
+    } else {
+      preview.textContent = json.length > 200 ? json.slice(0, 200) + "…" : json;
+    }
+  });
+  debugEntriesEl.appendChild(row);
+  // Trim DOM to match buffer cap.
+  while (debugEntriesEl.children.length > DEBUG_MAX) {
+    debugEntriesEl.removeChild(debugEntriesEl.firstChild);
+  }
+  if (debugAutoscroll.checked && debugDrawer.classList.contains("open")) {
+    debugDrawer.scrollTop = debugDrawer.scrollHeight;
+  }
+}
+
+debugToggle.addEventListener("click", () => {
+  debugDrawer.classList.toggle("open");
+  if (debugDrawer.classList.contains("open")) {
+    debugDrawer.scrollTop = debugDrawer.scrollHeight;
+  }
+});
+debugClear.addEventListener("click", () => {
+  debugLog.length = 0;
+  debugEntriesEl.innerHTML = "";
+});
+
+// ---------- RPC + SSE ----------
+async function rpc(body) {
+  logDebug("out", body);
+  let res;
+  try {
+    res = await fetch("/rpc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    logDebug("err", { error: err.message }, { request: body, error: err.message });
+    throw err;
+  }
+  if (res.status === 204) {
+    logDebug("in", { result: null, id: body.id }, { status: 204, request: body });
+    return null;
+  }
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    logDebug("err", json, { status: res.status, request: body, response: json });
+    throw new Error(json.error || `HTTP ${res.status}`);
+  }
+  logDebug("in", json);
+  return json;
+}
+
+async function revertFromPart(partId, originalText) {
+  if (state.turnInFlight) {
+    appendMeta("cannot revert while a turn is in flight", "err");
+    return;
+  }
+  try {
+    await fetch(`/sessions/${encodeURIComponent(state.sessionId)}/revert`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ partId }),
+    });
+    promptEl.value = originalText;
+    promptEl.focus();
+  } catch (err) {
+    appendMeta(`revert failed: ${err.message}`, "err");
+  }
+}
+
+function appendMeta(text, cls = "meta") {
+  const d = document.createElement("div");
+  d.className = cls;
+  d.textContent = text;
+  logEl.appendChild(d);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+async function init() {
+  appendMeta("initialize…");
+  await rpc({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: 1,
+      // Explicit refusal of fs/terminal surfaces — R13. The bridge also
+      // enforces this, but advertising on initialize is the contractual
+      // signal per ACP v1.
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+    },
+  });
+  appendMeta("session/new…");
+  const sess = await rpc({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "session/new",
+    params: {},
+  });
+  state.sessionId = sess.sessionId;
+  appendMeta(`sessionId=${state.sessionId}`);
+
+  // Hydrate from snapshot BEFORE opening SSE so the reducers never run
+  // against a half-populated state.
+  try {
+    const snapRes = await fetch(
+      `/sessions/${encodeURIComponent(state.sessionId)}/history`,
+    );
+    if (snapRes.ok) {
+      const snap = await snapRes.json();
+      hydrateFromSnapshot(snap);
+    }
+  } catch (err) {
+    appendMeta(`hydration failed: ${err.message}`, "err");
+  }
+
+  render();
+
+  const es = new EventSource(
+    `/events?sessionId=${encodeURIComponent(state.sessionId)}`,
+  );
+  es.onmessage = (ev) => {
+    const frame = JSON.parse(ev.data);
+    logDebug("in", frame);
+    applyFrame(frame);
+    render();
+  };
+  es.onerror = () => {
+    // Treat as unrecoverable for the PoC — browsers reconnect but the bridge
+    // may not have the session any longer.
+    appendMeta("[SSE disconnected — reload the page to reconnect]", "err");
+  };
+}
+
+// ---------- Event wiring ----------
 sendBtn.addEventListener("click", async () => {
   const text = promptEl.value.trim();
-  if (!text || !sessionId) return;
-  appendLog("user", text);
+  if (!text || !state.sessionId || state.agentExited) return;
+  // Add the user message to state optimistically so it gets a stable part
+  // id the user can click "Edit" on. Counter-sync with the bridge: the
+  // bridge mints `syn_user_message_N` on the server-echoed user_message_chunk
+  // using its own counter. Both counters increment by exactly one per user
+  // turn, so the optimistic id here matches the id in bridge history and
+  // POST /revert works without extra bookkeeping. The browser reducer skips
+  // the echo itself (see applySessionUpdate).
+  synPartCounter += 1;
+  const partId = `syn_user_message_${synPartCounter}`;
+  const part = { id: partId, kind: "user_message", text, reverted: false };
+  state.parts.set(partId, part);
+  state.order.push({ kind: "part", id: partId });
   promptEl.value = "";
-  currentAssistDiv = null;
 
-  sendBtn.disabled = true;
-  cancelBtn.disabled = false;
+  // Reset per-kind active-part tracking BEFORE the turn fires. Hydration on
+  // reload restores these trackers to the previous turn's last part (to
+  // survive mid-turn reloads); without this reset, the first agent chunk of
+  // the *next* turn appends to the old part instead of minting a new one.
+  activePartByKind.agent_message = null;
+  activePartByKind.agent_thought = null;
+  activePartByKind.user_message = null;
+
+  state.turnInFlight = true;
+  render();
   try {
     const res = await rpc({
       jsonrpc: "2.0",
       id: Date.now(),
       method: "session/prompt",
       params: {
-        sessionId,
+        sessionId: state.sessionId,
         prompt: [{ type: "text", text }],
       },
     });
-    appendLog("meta", `session/prompt returned stopReason=${res?.stopReason}`);
+    appendMeta(`session/prompt returned stopReason=${res?.stopReason}`);
   } catch (err) {
-    appendLog("err", `prompt failed: ${err.message}`);
+    appendMeta(`prompt failed: ${err.message}`, "err");
   } finally {
-    sendBtn.disabled = false;
-    cancelBtn.disabled = true;
+    state.turnInFlight = false;
+    state.streamingThoughtActive = false;
+    // Reset active-part tracking so the next turn opens fresh nodes.
+    // All three kinds are cleared even though user_message isn't driven by
+    // the reducer path — defense-in-depth if that ever changes.
+    activePartByKind.agent_message = null;
+    activePartByKind.agent_thought = null;
+    activePartByKind.user_message = null;
+    // Reveal any text still queued in the typewriter buffer — the turn is
+    // over, holding text back would just look broken.
+    flushTypewriter();
+    render();
   }
 });
 
 cancelBtn.addEventListener("click", async () => {
-  if (!sessionId) return;
-  appendLog("meta", `session/cancel @ ${Date.now()}`);
+  if (!state.sessionId) return;
+  appendMeta(`session/cancel @ ${Date.now()}`);
   try {
     await rpc({
       jsonrpc: "2.0",
       method: "session/cancel",
-      params: { sessionId },
+      params: { sessionId: state.sessionId },
     });
   } catch (err) {
-    appendLog("err", `cancel failed: ${err.message}`);
+    appendMeta(`cancel failed: ${err.message}`, "err");
   }
 });
 
@@ -241,7 +1148,7 @@ promptEl.addEventListener("keydown", (e) => {
   }
 });
 
-init().catch((err) => appendLog("err", `init failed: ${err.message}`));
+init().catch((err) => appendMeta(`init failed: ${err.message}`, "err"));
 </script>
 </body>
 </html>

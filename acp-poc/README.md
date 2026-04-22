@@ -63,6 +63,38 @@ Observed `session/update` variants in a single 47s turn: `user_message_chunk` (s
 - The `initialize` response includes an `authMethods` field containing auth *method descriptors* (e.g., `{ id: "opencode-login", name: "Login with opencode" }`), not credential values. It's redacted anyway in this PoC as a structural safeguard, but in this version of opencode the actual API key never appears on the stdio wire — it's read from `~/.local/share/opencode/auth.json` by the subprocess.
 - SSE comment heartbeats (`: heartbeat\n\n`) do not fire `EventSource.onmessage`, so no client-side filtering is needed. This is the right default.
 
+## UI requirements verdict (follow-up to `acp-poc/docs/ui-requirements.md`)
+
+The 13-row coverage table in `docs/ui-requirements.md` posed the question: *can a real chat UI be built over ACP v1 + the narrow extensions OpenCode already ships?* The research said yes. The implementation landed by `docs/plans/2026-04-22-001-feat-acp-ui-requirements-plan.md` answers it with running code. Disposition per row:
+
+| # | Requirement | Disposition | Notes |
+|---|---|---|---|
+| 1 | Agent exited banner | bridge-synthesized | `bridge/agent_died` SSE frame drives a sticky banner in the UI. Out-of-band vs. ACP, matches origin-doc Row 1's "Our take". |
+| 2 | Message edit / revert / truncate | bridge-synthesized | `POST /sessions/:id/revert` → `sessionUpdate: "x_part_removed"` frames. Opencode's transcript diverges; UI is explicit about it. |
+| 3 | Diff rendering | pure-ACP + UI work | Nested in `tool_call_update.content[]` per origin-doc Row 3. UI colorizes `+`/`-`/`@@` lines. |
+| 4 | Tool-call `failed` state | extension (OpenCode-aligned) | `status: "failed"` on `tool_call_update`. Non-spec but matches OpenCode's wire. |
+| 5 | Pending permission after reconnect | pure-ACP (bridge replay) | Bridge persists pending `session/request_permission` in-memory by `id`; re-emits on new SSE connect. |
+| 6 | Thinking vs acting | pure-ACP (client-derived) | UI derives from stream presence + live tool-call state. No new wire fields. |
+| 7 | Plan with title/streaming/error | extension + bridge synthesis | Bridge maps `todowrite` tool output → `sessionUpdate: "plan"` with extension fields. UI renders dedicated panel. |
+| 8 | Streaming deltas: append vs replace | pure-ACP | Pure-delta model; UI accumulates text into the active part id. |
+| 9 | Part IDs for reconnect upsert | pure-ACP + UI work | State keyed on server-emitted `partId` / `toolCallId`; synthetic ids where absent. |
+| 10 | Session hydration on reconnect | extension (REST) | `GET /sessions/:id/history` returns the accumulated snapshot. Bridge holds the truth. |
+| 11 | Cancel running turn | pure-ACP | `session/cancel`; unchanged from v0. |
+| 12 | Long turns / HTTP timeout | deferred | Ship blocking `session/prompt` for v1. `session/prompt_async` is a future extension. |
+| 13 | `fs/*` / `terminal/*` dead-letter | pure-ACP | Client advertises `fs: false, terminal: false`; bridge additionally refuses any inbound with JSON-RPC `-32601`. |
+
+**What this proves.** Of 13 rows: 6 are pure-ACP, 4 are extensions OpenCode already ships (or directly analogous), 3 are bridge-synthesized for the PoC. The narrow extension surface matches origin-doc §"What this tells us" bullet 2: *the extensions we need are the same extensions OpenCode already ships.*
+
+**Pre-production TODOs surfaced by implementation:**
+
+- *Revert divergence is visible but not corrected.* Editing a message reverts the UI's view of the transcript; opencode's transcript does not reset. Future ACP or an opencode fork is required to fix this at the protocol level.
+- *In-memory history does not survive bridge restart.* Browser reload after bridge restart triggers a new `session/new` and the history endpoint returns 410; the UI resets. Acceptable for PoC; persistence is a separate plan.
+- *Synthetic part ids are monotonic per-connection.* If opencode emits frames without `partId` and two separate UI clients attach to the same session, their synthetic ids could collide on hydration. Not an issue for single-client PoC; flag for any multi-client future.
+
+**Test coverage.** `acp-poc/bridge/src/history.test.ts` (10 cases) exercises the reducer for tool-call lifecycle, delta accumulation, failure capture, plan replacement, pending permission lifecycle, and revert tail pruning. `acp-poc/bridge/src/plan-synth.test.ts` (7 cases) covers the `todowrite` → `plan` synthesis for happy path, malformed payloads, non-todowrite tools, running-state rejection, content[]-embedded JSON, unknown statuses, and empty todos. Run with `node --import tsx --test src/history.test.ts src/plan-synth.test.ts` from `acp-poc/bridge/`.
+
+**Not exercised by automated tests.** The HTML's state reducer is inspected by manual browser use; no Playwright harness is set up in this PoC. A future production implementation should stand up a browser-driven E2E check (the `docs/solutions/best-practices/headless-probe-vs-browser-parity-2026-04-22.md` learning applies).
+
 ---
 
 *Artifact disposition: this codebase is tagged conceptually as `v0-stdio-viability` and is not meant to iterate into production. The README above is the deliverable. If the 005 decision commits and someone productionizes, start from the architecture and the TODO list — don't extend this bridge.*
