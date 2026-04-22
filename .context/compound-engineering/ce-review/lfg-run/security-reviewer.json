@@ -1,0 +1,110 @@
+{
+  "reviewer": "security",
+  "scope": "acp-poc/bridge: GET /sessions/:id/history, POST /sessions/:id/revert, fs/terminal refusal, pending-permission replay, Origin middleware regression across new routes",
+  "threat_model": "Local-only PoC bound to 127.0.0.1:3001. Trust anchors: Host + Origin middleware (DNS-rebinding + cross-origin-browser defense). Single-user; no authn by design.",
+  "findings": [
+    {
+      "id": "sec-1",
+      "severity": "P3",
+      "confidence": 0.7,
+      "title": "REFUSED_AGENT_METHOD regex is case-sensitive and whitespace-intolerant — minor defense-in-depth gap",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/bridge/src/index.ts",
+      "line": 28,
+      "description": "The filter /^(?:fs|terminal)\\// is anchored but does not use the /i flag and does not trim whitespace. A misbehaving/compromised agent sending method 'Fs/read_text_file' or ' fs/read_text_file' would bypass the bridge-side refusal and the frame would fan out to the browser.",
+      "exploitability": "Low. The agent subprocess is opencode itself, which emits standard lowercase ACP methods. The browser has an independent second-layer defense: applyFrame() only whitelists 'session/request_permission' for agent-initiated requests and replies -32601 to everything else. A bypass would surface as a harmless -32601 reply.",
+      "recommendation": "Tighten to /^(?:fs|terminal)\\//i and optionally .trim() before test(). Low-cost hardening of a layer that already has a second layer behind it.",
+      "is_in_diff": true
+    },
+    {
+      "id": "sec-2",
+      "severity": "P3",
+      "confidence": 0.65,
+      "title": "POST /sessions/:id/revert accepts unbounded JSON body and unbounded partId length",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/bridge/src/index.ts",
+      "line": 325,
+      "description": "c.req.json() on /revert has no size cap; partId is only checked for 'non-empty string'. A local process (or malicious page on the same origin that somehow obtains CSRF-bypassing permission) could POST arbitrarily large bodies or megabyte-long partId strings, causing JSON parse cost and findIndex scans.",
+      "exploitability": "Low. Local-only, same-origin only. Host + Origin middleware blocks cross-origin browser attackers. A local process that already has loopback HTTP access has equal or greater DoS capability via other means.",
+      "recommendation": "Cap body size (e.g., 4 KiB) and cap partId length (e.g., 256 chars). PoC-proportional hardening; not required for merge.",
+      "is_in_diff": true
+    },
+    {
+      "id": "sec-3",
+      "severity": "P3",
+      "confidence": 0.6,
+      "title": "SessionHistory.removedPartIds grows unbounded across repeated reverts",
+      "file": "/Users/pedro.figueiredo/Documents/git/personal/distributed-agent/acp-poc/bridge/src/history.ts",
+      "line": 81,
+      "description": "Each revert adds to a Set that is never pruned and is cloned into every /sessions/:id/history snapshot response. Over a long-running session with many reverts, the snapshot payload and memory cost grow linearly. Not a security vulnerability in the traditional sense, but a slow resource-exhaustion surface that a buggy/malicious client could accelerate by repeatedly reverting.",
+      "exploitability": "Negligible on the PoC. Sessions don't span days.",
+      "recommendation": "Cap removedPartIds at e.g. 1000 entries (FIFO eviction) or document the bound as acceptable. PoC-proportional, non-blocking.",
+      "is_in_diff": true
+    }
+  ],
+  "residual_risks": [
+    {
+      "id": "risk-1",
+      "title": "No authentication on loopback endpoints — any local process can drive the bridge",
+      "status": "accepted_by_design",
+      "note": "User confirmed this is the PoC threat model. All clients on the same Origin have equal power. Pending-permission replay on SSE reconnect is the intended behavior: a reconnecting tab must see outstanding prompts. There is no per-tab identity to enforce."
+    },
+    {
+      "id": "risk-2",
+      "title": "SECRET_KEY_PATTERN credential-redaction regex is pre-production TODO #3",
+      "status": "already_tracked",
+      "note": "Acknowledged per user instruction; not re-flagged."
+    },
+    {
+      "id": "risk-3",
+      "title": "Agent-controlled data (permission params, tool_call content, plan entries) flows into SSE snapshots and is rendered in the browser",
+      "status": "mitigated",
+      "note": "Browser uses textContent and typed DOM construction throughout for agent-controlled strings (web/index.html lines 265, 292, 302, 329, 336, 555, 570). No innerHTML sinks observed for agent-controlled values. renderTextBlock handles diff text via per-line <span>.textContent. No XSS path identified in the diff."
+    },
+    {
+      "id": "risk-4",
+      "title": "partId from POST /revert is trusted only as a Map key",
+      "status": "safe",
+      "note": "Traced: body.partId -> history.removeFromPart(partId) -> findIndex + Map.delete + Set.add, then echoed back in an x_part_removed frame whose partId is rendered via textContent on the browser side. No SQL, shell, filesystem, template, or log sink in the bridge's revert path. Not an injection vector."
+    }
+  ],
+  "regression_checks": {
+    "origin_middleware_split_preserved": {
+      "status": "preserved",
+      "evidence": "acp-poc/bridge/src/index.ts:157-176 applies app.use('*', ...) BEFORE route registration. New routes GET /sessions/:id/history and POST /sessions/:id/revert inherit the split rule. GET uses lenient-on-absent Origin (safe for same-origin hydration fetch); POST uses strict-present-and-matching Origin (matches existing /rpc behavior). No regression vs. the 2026-04-22 origin-header learning."
+    },
+    "fs_terminal_refusal_reaches_agent": {
+      "status": "working",
+      "evidence": "index.ts:105 tests REFUSED_AGENT_METHOD before fanOut; replies -32601 via replyErrorToAgentRequest. Browser advertises clientCapabilities.fs={readTextFile:false,writeTextFile:false} and terminal:false on initialize (web/index.html:692-695). Defense in depth present: browser applyFrame() whitelists only session/request_permission for agent-initiated methods (index.html:393-406)."
+    },
+    "pending_permission_replay_is_per_client_not_broadcast": {
+      "status": "correct",
+      "evidence": "index.ts:403-410 runs inside the SSE stream start() callback, which fires once per new client. The replay loop targets only the newly-connected client, not session.sseClients. Reply via POST /rpc correctly calls history.resolvePermission(frame.id) on line 228 so later reconnects don't re-prompt."
+    },
+    "session_id_param_validation": {
+      "status": "safe",
+      "evidence": "Both new routes strict-equal activeSession.id against the URL-decoded :id param. Hono ':id' does not match '/', so path traversal via :id is not reachable. The id is only used for equality comparison, never as a filesystem, shell, or SQL argument."
+    }
+  },
+  "testing_gaps": [
+    {
+      "id": "test-1",
+      "title": "No test covering POST /sessions/:id/revert when :id does not match activeSession.id",
+      "recommendation": "Add a smoke test asserting 404 when :id is a bogus session string; asserts the ownership check stays in place through future refactors."
+    },
+    {
+      "id": "test-2",
+      "title": "No test covering refused agent method — e.g., a synthetic fs/read_text_file agent-initiated request must produce -32601 on stdin and must NOT be fanned out to SSE clients",
+      "recommendation": "Unit test on the onAgentRequest path or integration test that injects a crafted JSON-RPC frame on stdout and verifies the bridge emits a -32601 reply and no SSE frame."
+    },
+    {
+      "id": "test-3",
+      "title": "No test covering Origin middleware across the two new routes (GET /history lenient-on-absent, POST /revert strict)",
+      "recommendation": "Extend the origin regression suite from the 2026-04-22 learning to cover the two new paths. Two assertions each (present-and-match vs. absent for GET; present-and-match vs. absent for POST) are sufficient."
+    },
+    {
+      "id": "test-4",
+      "title": "No test confirming pending-permission replay targets only the reconnecting SSE client (not existing clients)",
+      "recommendation": "Spin up two SSE clients, enqueue a pending permission, reconnect one, assert the other did not receive a duplicate request_permission frame."
+    }
+  ],
+  "summary": "No P0 or P1 findings. The diff is tight: Host + Origin middleware is correctly preserved across new routes, partId has no dangerous sink, pending-permission replay is per-reconnect not broadcast, and the fs/terminal refusal has a second-layer defense in the browser. Three P3 hardening notes (regex case/whitespace, body/partId size caps, removedPartIds unbounded growth) are the only residual items and are non-blocking for a local-only PoC."
+}

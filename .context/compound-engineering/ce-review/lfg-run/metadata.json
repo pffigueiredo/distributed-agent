@@ -1,0 +1,7 @@
+{
+  "run_id": "lfg-run",
+  "branch": "feat/acp-stdio-viability",
+  "head_sha": "eeb3d8cd5dad76a05ab9d1141c363584a8f3fce9",
+  "verdict": "Ready with fixes",
+  "completed_at": "2026-04-22T09:48:17Z"
+}
