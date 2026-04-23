@@ -3,3 +3,9 @@ node_modules/
 bridge/dist/
 .DS_Store
 opencode.json
+
+# Autonomous-pipeline artifacts (ce-review, ce-plan, ce-brainstorm runs).
+# These are local breadcrumbs, not curated output. Curated outputs live in
+# docs/plans/ and docs/solutions/. User-curated todos at .context/todos/
+# are intentionally tracked.
+.context/compound-engineering/
