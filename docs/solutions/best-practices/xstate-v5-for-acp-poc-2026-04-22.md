@@ -1,6 +1,7 @@
 ---
 title: XState v5 for ACP PoC state management — pros, cons, and what cost a line
 date: 2026-04-22
+last_updated: 2026-04-23
 category: best-practices
 module: acp-poc
 problem_type: best_practice
@@ -11,6 +12,7 @@ applies_when:
   - "Managing cross-process state (bridge + browser) where ad-hoc boolean flags are multiplying"
   - "Hot paths mix lifecycle (session, connection) with content reducers (history, messages)"
   - "Working without a frontend bundler and wondering if a state-machine library is still viable"
+  - "Weighing whether a state-machine library is worth the cost for 3–6 cooperating flags"
 tags:
   - xstate
   - state-machines
@@ -144,6 +146,55 @@ The costs are real but small: one ~15 KB dependency in the browser, a shift from
 - **`plan-synth` machine candidacy.** Currently a pure function. Converting to a statechart *might* improve legibility around "tool input only" vs "tool output available" transitions, but the pain isn't there yet.
 - **Adopting a bundler to remove browser/bridge machine duplication.** The tool-call machine is defined twice (bridge TS + browser JS) solely because the no-bundler constraint forbids sharing files. If a second such shared machine appears, revisit.
 - **Browser-side machine tests.** The connection and turn machines live inline in `index.html` with no test harness. Extracting them into importable modules and wiring a browser test runner would mirror the unit-test affordance we now have on the bridge. Separate plan.
+
+## Postscript: honest calibration after review + reflection (2026-04-23)
+
+The Verdict section above was written during execution, while the refactor was fresh and every collapse felt like a win. After landing a 10-reviewer pass that surfaced 55+ findings — 9 of which were real actionable bugs, several of them *introduced by the refactor itself* — a more honest assessment is owed.
+
+### The refactor introduced bugs that didn't exist before
+
+Not residual pre-existing bugs; genuinely new ones created by the machine-based rewrite:
+
+- **Initial WS connect failure now exits permanently** (adversarial-reviewer ADV-2). The pre-refactor `handleWsClose` retried on non-1000/1001 codes from any state. The refactored `connectionMachine.connecting` state had only `[isCode1001 → exited, fallback → exited]` — a 1006 before `open` landed in `exited` with no retry. Fixed in the todo-resolve pass.
+- **Retry budget resets on every `ready` entry** (reliability-reviewer REL-1). A flapping bridge would loop ~2 Hz forever because `ready.entry: "resetBudget"` reset the budget on every ready re-entry, no matter how brief. Fixed by gating the reset on a 5s dwell.
+- **Mid-turn reconnect loses turn state** (julik-frontend-races JUL-1). `turnActor` always booted to `idle`; the reconnected browser had no way to know the bridge was still processing. Send would re-enable; a click would get -32011. Fixed by seeding `turnInFlight` into the hydration snapshot + adding a `bridge/turn_settled` broadcast.
+- **Browser turn machine had no `AGENT_DIED` transition** (ADV-4). Between WS close 1001 firing and the `session/prompt` promise rejecting in the `finally`, both Send and Cancel were disabled. A UX regression that was structurally impossible pre-refactor because the old code didn't have a "turn machine" to be out of sync with the banner. Fixed by adding a root-level `AGENT_DIED` event.
+
+Each of these is a direct cost of introducing more abstraction. The machine gave us the *language* to talk about states — and therefore the surface area to get them wrong.
+
+### The rule of three had not been met
+
+The `sessionNewInFlight` Promise guard was one instance of a concurrency interlock. `sawRealPlanThisTurn` was one instance of a turn-scoped boolean. `state.turnInFlight` was one instance of an in-flight flag. One instance of each. I abstracted toward a generalization (state machines everywhere) before the duplication had shown up a third time.
+
+The one exception: the tool-call `type: "final"` cleanup is a genuine "we had four copies of the same guard" case. That one earned the abstraction.
+
+### Calibration by plan-depth
+
+- **Plan 001 (HTTP + SSE, 3 booleans):** this refactor would've been malpractice.
+- **Plan 002 (post-WS-port, 6 cooperating flags, `sessionNewInFlight` Promise guard):** barely worth it — 60/40 in favor. The `sessionNewInFlight` collapse and the close-code switch are real wins; most other units are wash-to-slight-loss.
+- **Hypothetical plan 004 (permissions machine, queued turns, multi-session):** the infrastructure pays for itself many times over.
+
+This is load-bearing future work, not a present-day win. Anyone reading this doc and expecting "XState made everything cleaner" will be disappointed. Lines of code went up ~5x on the touched files (+2075, -353). Most of that is machine declarations, `setup()` boilerplate, and types.
+
+### Threshold heuristic for a future reader
+
+Adopt XState (or equivalent) when you have:
+
+1. **3+ cooperating flags that change together** and no combination is illegal — the invariant lives in reviewer heads, not the type system.
+2. **A concurrency interlock implemented via a stashed Promise** — the Promise-based lock is a smell; a state is a name.
+3. **A "terminal is sticky" rule spread across multiple guard sites** — the `type: "final"` collapse is one of the cleanest wins available.
+
+Do NOT adopt it when:
+
+1. **One `loading: boolean`** in an otherwise-simple CRUD app.
+2. **A 4-state lifecycle with no payload-carrying transitions** — a pure function `(current, next) => terminal(current) ? current : next` beats 30 lines of XState v5 ceremony (we learned this the hard way with `advanceToolCallStatus` — the pure-`transition()` refactor made it better but it's still more code than the boolean it replaced).
+3. **You're tempted to add it "to be future-proof"** — the rule of three is stronger than a library's marketing page.
+
+### What I'd do differently
+
+Extract *just* the session lifecycle machine (`noSession → creatingSession → active → agentDied`). Leave the tool-call status as a pure function with a single `if (!terminal) call.status = next` guard. Don't touch the browser at all until a concrete second feature demands it. That would capture the ~70% of the wins at ~20% of the surface-area cost, and wouldn't have introduced any of the four regressions above.
+
+The current state of the branch is fine — the regressions were caught and fixed in the todo-resolve pass, and the machine infrastructure is legitimately useful for the next iteration. But if someone asks "should I refactor my cooperating booleans onto XState?" the answer is usually "not yet, and definitely not all at once."
 
 ## Sources & References
 
