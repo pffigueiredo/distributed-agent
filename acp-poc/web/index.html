@@ -41,7 +41,34 @@
   #log > div { margin-bottom: 8px; padding: 6px 8px; border-radius: 4px; white-space: pre-wrap; word-break: break-word; position: relative; }
   .part-user    { background: var(--user-bg); color: var(--user); }
   .part-assist  { background: var(--assist-bg); color: var(--assist); }
-  .part-thought { background: var(--thought-bg); color: var(--thought); font-style: italic; }
+  .part-thought { background: var(--thought-bg); color: var(--thought); }
+  .part-thought > details { width: 100%; }
+  .part-thought > details > summary {
+    cursor: pointer;
+    color: var(--thought);
+    font-style: italic;
+    user-select: none;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .part-thought > details > summary::-webkit-details-marker { display: none; }
+  .part-thought > details > summary::before {
+    content: "▶";
+    font-size: 9px;
+    opacity: 0.6;
+    display: inline-block;
+    transition: transform 0.1s;
+  }
+  .part-thought > details[open] > summary::before { transform: rotate(90deg); }
+  .part-thought > details > .thought-body {
+    margin-top: 6px;
+    white-space: pre-wrap;
+    font-style: italic;
+    color: var(--thought);
+    opacity: 0.85;
+  }
   .tool   { background: var(--tool-bg); color: var(--tool); }
   .tool.failed { background: var(--tool-err-bg); color: var(--tool-err); }
   .tool .tool-title { font-weight: bold; }
@@ -383,6 +410,40 @@ function makeOrUpdateNode(entry, existing) {
     const displayed = (part.kind === "agent_message" || part.kind === "agent_thought")
       ? (part.displayText ?? part.text)
       : part.text;
+    if (part.kind === "agent_thought") {
+      // Collapsible disclosure: auto-open while this part is the actively
+      // streaming thought, auto-close once when the run ends. After the
+      // one-shot auto-close, the native <details> owns its open state so
+      // the user can re-open via click.
+      const isActive =
+        part.id === activePartByKind.agent_thought &&
+        state.streamingThoughtActive;
+      let details = node.querySelector(":scope > details");
+      let summary, body;
+      if (!details) {
+        node.textContent = "";
+        details = document.createElement("details");
+        details.open = true;
+        summary = document.createElement("summary");
+        body = document.createElement("div");
+        body.className = "thought-body";
+        details.appendChild(summary);
+        details.appendChild(body);
+        node.appendChild(details);
+      } else {
+        summary = details.querySelector(":scope > summary");
+        body = details.querySelector(":scope > .thought-body");
+      }
+      summary.textContent = isActive ? "Thinking…" : "Thought";
+      body.textContent = displayed;
+      if (isActive) {
+        details.open = true;
+      } else if (!part.autoClosed) {
+        details.open = false;
+        part.autoClosed = true;
+      }
+      return node;
+    }
     node.textContent = displayed;
     if (part.kind === "user_message" && !part.reverted) {
       const btn = document.createElement("button");
