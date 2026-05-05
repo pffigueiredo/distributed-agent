@@ -75,7 +75,7 @@ The 13-row coverage table in `docs/ui-requirements.md` posed the question: *can 
 | 4 | Tool-call `failed` state | extension (OpenCode-aligned) | `status: "failed"` on `tool_call_update`. Non-spec but matches OpenCode's wire. |
 | 5 | Pending permission after reconnect | pure-ACP (bridge replay) | Bridge persists pending `session/request_permission` in-memory by `id`; re-emits on new SSE connect. |
 | 6 | Thinking vs acting | pure-ACP (client-derived) | UI derives from stream presence + live tool-call state. No new wire fields. |
-| 7 | Plan with title/streaming/error | extension + bridge synthesis | Bridge maps `todowrite` tool output → `sessionUpdate: "plan"` with extension fields. UI renders dedicated panel. |
+| 7 | Plan with title/streaming/error | pure-ACP (native) + bridge fallback | Opencode natively emits `sessionUpdate: "plan"` on `todowrite` completion (see `packages/opencode/src/acp/agent.ts`, ~L374/L903 on main). Bridge forwards it and sets `sawRealPlanThisTurn` to suppress the pre-existing `plan-synth.ts` fallback. UI renders the sidebar panel off the native frame. |
 | 8 | Streaming deltas: append vs replace | pure-ACP | Pure-delta model; UI accumulates text into the active part id. |
 | 9 | Part IDs for reconnect upsert | pure-ACP + UI work | State keyed on server-emitted `partId` / `toolCallId`; synthetic ids where absent. |
 | 10 | Session hydration on reconnect | extension (REST) | `GET /sessions/:id/history` returns the accumulated snapshot. Bridge holds the truth. |
