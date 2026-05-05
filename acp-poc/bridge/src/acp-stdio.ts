@@ -54,7 +54,9 @@ function redactSecrets(value: unknown): unknown {
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (SECRET_KEY_PATTERN.test(k)) {
+      // Numeric values are counters/metrics, never credentials. Skip redaction
+      // so usage counters (`*Tokens`) aren't false-positived by the pattern.
+      if (SECRET_KEY_PATTERN.test(k) && typeof v !== "number") {
         out[k] = "[redacted]";
       } else {
         out[k] = redactSecrets(v);

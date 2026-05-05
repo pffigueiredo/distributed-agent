@@ -43,9 +43,8 @@ The verdict is an **input** to the 005-vs-006 architectural decision, not a reso
 
 1. **Cold-start reduction.** 1075ms median is a real UX cost for spawn-per-session. Either (a) switch to a warmed-pool deployment, or (b) find opencode startup flags / prewarm tricks, or (c) accept the 1s+ gate before every new session.
 2. **Cancellation semantics.** Re-run the cancel probe later in the turn (after `agent_message_chunk` has started) to confirm `stopReason` actually distinguishes user-cancel from end-turn. The ACP spec has a `cancelled` stopReason; this PoC never observed it because the cancel raced ahead of generation.
-3. **Usage-token redaction false positive.** The pattern-based credential redaction (`/token|key|secret|credential|password|auth|bearer/i`) correctly redacts `authMethods` but also redacts `totalTokens`, `inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens` in the `session/prompt` response's `usage` object. These are counters, not credentials. Fix: either exclude `*Tokens` counters explicitly, or move to an allowlist on the initialize response rather than a denylist on all frames.
-4. **Permission-prompt coverage.** Confirm the bridge's permission-reply plumbing against a real `session/request_permission` before shipping. A config change (`opencode.json` with `permission: ask` for write/bash, or a non-`build` mode) should trigger one.
-5. **Port binding.** The plan specified :3000; this run used :3001 because Cursor was on :3000 locally. Make the port configurable via `PORT` env (already implemented) and document the expectation.
+3. **Permission-prompt coverage.** Confirm the bridge's permission-reply plumbing against a real `session/request_permission` before shipping. A config change (`opencode.json` with `permission: ask` for write/bash, or a non-`build` mode) should trigger one.
+4. **Port binding.** The plan specified :3000; this run used :3001 because Cursor was on :3000 locally. Make the port configurable via `PORT` env (already implemented) and document the expectation.
 
 ## Appendix — ACP-literacy notes
 
